@@ -8,11 +8,12 @@ use crate::callsigns::Callsigns;
 use crate::constants::*;
 use crate::fft::{Transform, ZERO};
 use crate::ldpc_code::{self, Message, message_of};
-use crate::ldpc_decoder::{KnownBits, LdpcDecoder, SoftBits};
+use crate::ldpc_decoder::{KnownBits, LdpcDecoder, SoftBits, Tries};
 use crate::message;
 use crate::search::Candidate;
 use crate::simd::{all, f32x4, f32x8, larger, largest, load, split, store, sum};
 use crate::tables::TABLES;
+use crate::tracker::{self, Known, Tracker};
 
 /// A decoded signal.
 pub struct Signal {
@@ -35,10 +36,17 @@ pub struct Apriori {
     pub known: KnownBits,
 }
 
+impl Apriori {
+    fn is_set(&self, bit: usize) -> bool {
+        self.message >> (MSG_BITS - 1 - bit) & 1 != 0
+    }
+}
+
 /// What all candidates of a pass share.
 pub struct Context<'a> {
     pub band: &'a Band,
     pub depth: i32,
+    pub extra_deep: bool,
     pub calls: &'a Callsigns,
     pub apriori: &'a [Apriori],
     pub qso_freq: i32,
@@ -48,14 +56,16 @@ pub struct Context<'a> {
 pub struct Demodulator {
     fft: Transform,
     ldpc: LdpcDecoder,
+    /// Made when it is first needed.
+    tracker: Option<Box<Tracker>>,
     z: Vec<Complex32>,
     /// The signal at 200 samples per second.
     re: Vec<f32>,
     im: Vec<f32>,
     /// Power of each tone of each symbol.
-    power: [[f32; TONES]; SYMBOLS],
+    power: tracker::Power,
     /// Amplitudes, in the order of the bits they stand for.
-    amplitude: [(f32x8, f32x8); SYMBOLS],
+    amplitude: tracker::Amplitude,
     /// Soft bits: from 1, 2 and 3 symbols, and ratios.
     soft: [SoftBits; LLR_SETS],
 }
@@ -65,6 +75,7 @@ impl Demodulator {
         Self {
             fft: Transform::backward(DOWN_FFT),
             ldpc: LdpcDecoder::new(),
+            tracker: None,
             z: vec![ZERO; DOWN_FFT],
             re: vec![0.0; DOWN_SAMPLES + LANES],
             im: vec![0.0; DOWN_SAMPLES + LANES],
@@ -108,25 +119,69 @@ impl Demodulator {
         let good = self.sync_symbols(start);
         if good <= SYNC_REJECT { return Err(Failure::Sync); }
         self.soft_bits(start);
-        let mut attempt = |soft: &SoftBits, known: &KnownBits, kind: i32| {
-            if !self.ldpc.decode(soft, known, context.depth) { return None; }
-            let message = message_of(&self.ldpc.word);
-            message::unpack(message, context.calls, "", "")?;
-            Some((message, self.ldpc.errors, self.ldpc.distance, kind))
-        };
-        let found = self.soft.iter().find_map(|soft| attempt(soft, &[0; LDPC_N], 0)).or_else(|| {
-            context.apriori.iter().find_map(|apriori| {
-                if apriori.kind >= AP_BOTH_CALLS && (freq - context.qso_freq as f32).abs() > AP_WIDTH { return None; }
-                attempt(&with_known(&self.soft[0], apriori), &apriori.known, apriori.kind)
-            })
-        });
-        let Some((message, errors, distance, apriori)) = found else {
+        let away = (freq - context.qso_freq as f32).abs();
+        let known = context.apriori.iter().filter(|apriori| apriori.kind < AP_BOTH_CALLS || away <= AP_WIDTH);
+        let found = if context.extra_deep { self.track(context, known, away <= QSO_NEAR)? } else { self.correct(context, known) };
+        let Some(Found { message, tones, errors, distance, apriori }) = found else {
             return Err(if context.apriori.is_empty() { Failure::Decode } else { Failure::TryAgain });
         };
-        let tones = ldpc_code::tones(message);
         let snr = self.snr(&tones, noise);
         if good <= SYNC_WEAK && snr < SNR_MIN { return Err(Failure::TryAgain); }    // too weak to be believed
         Ok(Signal { message, tones, freq, time, snr: snr.max(SNR_MIN), sync: candidate.sync, errors, distance, apriori })
+    }
+
+    /// Error correction with one set of soft bits after the other.
+    fn correct<'a>(&mut self, context: &Context, known: impl Iterator<Item = &'a Apriori>) -> Option<Found> {
+        let tries = match context.depth { DEPTH_FAST => Tries::Nothing, DEPTH_NORMAL => Tries::Received, _ => Tries::Sums(OSD_TRIES_DEEP) };
+        for soft in &self.soft {
+            if self.ldpc.decode(soft, &[0; LDPC_N], tries) && let Some(found) = found(&self.ldpc, context.calls, 0) { return Some(found); }
+        }
+        for apriori in known {
+            if self.ldpc.decode(&with_known(&self.soft[0], apriori), &apriori.known, tries) && let Some(found) = found(&self.ldpc, context.calls, apriori.kind) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// The same with the channel tracker. is_near: is this the frequency of the contact, where known bits may help even if there
+    /// seems to be no signal?
+    fn track<'a>(&mut self, context: &Context, known: impl Iterator<Item = &'a Apriori>, is_near: bool) -> Result<Option<Found>, Failure> {
+        let tracker = self.tracker.get_or_insert_with(|| Box::new(Tracker::new()));
+        let (power, amplitude, ldpc) = (&self.power, &self.amplitude, &mut self.ldpc);
+        let is_deep = context.depth == DEPTH_DEEP;
+        let tries = Tries::Sums(if is_deep { OSD_MAX_TRIES } else { TRACK_OSD_TRIES });
+        let mut tracked = [0.0; BIT_PAD];
+        let is_signal = tracker::quick_test(power) >= TRACK_QUICK && {
+            tracker.prepare(power, amplitude, None);
+            tracker.first() >= TRACK_FIRST && tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL
+        };
+        if !is_signal && !is_near { return Err(Failure::Sync); }
+
+        const NONE: KnownBits = [0; LDPC_N];
+        let check = |tracker: &mut Tracker, ldpc: &LdpcDecoder, known: &KnownBits, kind: i32| {
+            found(ldpc, context.calls, kind).filter(|found| is_believable(tracker, power, amplitude, known, found))
+        };
+        if is_signal {
+            // Soft bits from 1 symbol are enough for strong signals. After those of the tracker the rest finds few more, so depth 2
+            // leaves it out.
+            let [one, others @ ..] = &self.soft;
+            if ldpc.decode(one, &NONE, tries) && let Some(found) = check(tracker, ldpc, &NONE, 0) { return Ok(Some(found)); }
+            if decode_tracked(tracker, ldpc, &mut tracked, tries) && let Some(found) = check(tracker, ldpc, &NONE, 0) { return Ok(Some(found)); }
+            for soft in others.iter().filter(|_| is_deep) {
+                if ldpc.decode(soft, &NONE, tries) && let Some(found) = check(tracker, ldpc, &NONE, 0) { return Ok(Some(found)); }
+            }
+        }
+        for apriori in known {
+            // known bits mean known tones, which help the tracker like the sync symbols do
+            let mut prior = [0.0; BIT_PAD];
+            for i in (0..MSG_BITS).filter(|i| apriori.known[*i] != 0) { prior[i] = if apriori.is_set(i) { TRACK_KNOWN } else { -TRACK_KNOWN }; }
+            tracker.prepare(power, amplitude, None);
+            tracker.track(Known::Bits(&prior), &mut tracked);
+            if ldpc.decode(&with_known(&tracked, apriori), &apriori.known, tries)
+                && let Some(found) = check(tracker, ldpc, &apriori.known, apriori.kind) { return Ok(Some(found)); }
+        }
+        Ok(None)
     }
 
     /// Cuts the band freq - 1.5 ... freq + 8.5 tones out of the spectrum of the recording, moves freq to zero and transforms
@@ -266,6 +321,46 @@ impl Demodulator {
     }
 }
 
+/// What the error correction has found.
+struct Found {
+    message: Message,
+    tones: tracker::Tones,
+    errors: i32,
+    distance: f32,
+    apriori: i32,
+}
+
+/// The codeword of the decoder, if it is a message.
+fn found(ldpc: &LdpcDecoder, calls: &Callsigns, apriori: i32) -> Option<Found> {
+    let message = message_of(&ldpc.word);
+    message::unpack(message, calls, "", "")?;
+    Some(Found { message, tones: ldpc_code::tones(message), errors: ldpc.errors, distance: ldpc.distance, apriori })
+}
+
+/// Error correction of the soft bits of the tracker. If it fails, what it has learnt about the bits helps the tracker to tell the
+/// tones apart, and it tries again.
+fn decode_tracked(tracker: &mut Tracker, ldpc: &mut LdpcDecoder, soft: &mut SoftBits, tries: Tries) -> bool {
+    const NONE: KnownBits = [0; LDPC_N];
+    if ldpc.decode(soft, &NONE, tries) { return true; }
+    (1..=TRACK_ROUNDS).any(|round| {
+        let prior = std::array::from_fn(|i| (TRACK_FEEDBACK*(ldpc.learnt[i] - soft[i])).clamp(-TRACK_FEEDBACK_MAX, TRACK_FEEDBACK_MAX));
+        tracker.track(Known::Bits(&prior), soft);
+        ldpc.decode(soft, &NONE, if round == TRACK_ROUNDS { tries } else { Tries::Nothing })
+    })
+}
+
+/// Is this message a much better explanation of the recording than a random one? The error correction finds some codeword near any
+/// soft bits if it searches long enough. Among 2^77 messages one is by chance better than the average by a factor of 2^77, so a
+/// real one has to be better than that; by less if some bits were known.
+fn is_believable(tracker: &mut Tracker, power: &tracker::Power, amplitude: &tracker::Amplitude, known: &KnownBits, found: &Found) -> bool {
+    if found.errors <= TRACK_CHECK_ERRORS { return true; }
+    let unknown = known[..MSG_BITS].iter().filter(|known| **known == 0).count();
+    tracker.prepare(power, amplitude, Some(&found.tones));
+    let (message, any) = (tracker.evidence(Known::Tones(&found.tones)), tracker.evidence(Known::Nothing));
+    tracker.prepare(power, amplitude, None);                  // as it was
+    message - any - LN_2 as f32*unknown as f32 >= -TRACK_CHECK_SLACK - TRACK_CHECK_SHARE*any
+}
+
 /// Bins 0 ... 7 of a DFT of 32 points: with n = a + 4b an FFT of 8 points over b, for the 4 values of a side by side, then a
 /// sum over a with twiddle factors.
 fn symbol_tones(re: &[f32], im: &[f32]) -> ([f32; TONES], [f32; TONES]) {
@@ -333,7 +428,7 @@ fn with_known(soft: &SoftBits, apriori: &Apriori) -> SoftBits {
     let most = soft[..LDPC_N].iter().fold(0.0, |most, v| larger(v.abs(), most))*AP_LLR_GAIN;
     let mut result = *soft;
     for i in (0..MSG_BITS).filter(|i| apriori.known[*i] != 0) {
-        result[i] = if apriori.message >> (MSG_BITS - 1 - i) & 1 != 0 { most } else { -most };
+        result[i] = if apriori.is_set(i) { most } else { -most };
     }
     result
 }

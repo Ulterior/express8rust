@@ -113,7 +113,7 @@ fn exit_codes() {
     fs::write(folder.at("long.txt"), format!("CQ G0ABC IO91\n{}", "X".repeat(38))).unwrap();
     const CQ: &str = "CQ G0ABC IO91";
     let (no_folder, missing) = (folder.at("missing/x.wav"), folder.at("missing.txt"));
-    let decode: [(&[&str], i32); 9] = [(&[], 2), (&["--nonsense", "x.wav"], 2), (&["--refine-fix=1", "x.wav"], 2), (&[&wav, "4"], 2), (&[&wav], 1),
+    let decode: [(&[&str], i32); 10] = [(&[&wav, "1", "--extra-deep"], 2), (&[], 2), (&["--nonsense", "x.wav"], 2), (&["--refine-fix=1", "x.wav"], 2), (&[&wav, "4"], 2), (&[&wav], 1),
         (&[&missing], 1), (&[&wav, "--threads", "0"], 2), (&[&wav, "--threads=x"], 2), (&[&wav, "--threads"], 2)];
     for (args, expected) in decode { assert_eq!(code("decode", args), expected, "{args:?}"); }
     let (long, empty) = (folder.at("long.txt"), folder.at("empty.txt"));

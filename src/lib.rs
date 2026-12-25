@@ -42,6 +42,7 @@ mod simd;
 mod spectrogram;
 mod subtractor;
 mod tables;
+mod tracker;
 mod wav;
 mod workers;
 

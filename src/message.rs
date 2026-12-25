@@ -643,7 +643,11 @@ pub fn known(my_call: &str, his_call: &str, qso_state: usize) -> Vec<Apriori> {
         let text = if kind == AP_CQ { ANY_CQ.to_string() } else { format!("{start} {end}") };
         let first = match kind { AP_CQ | AP_MYCALL => AP_CALL_BITS, AP_BOTH_CALLS => 2*AP_CALL_BITS, _ => MSG_BITS };
         let known = std::array::from_fn(|i| (i < MSG_BITS && (i < first || i >= I3_BIT)) as u8);
-        list.push(Apriori { kind, message: pack(&text, &mut calls), known });
+        let message = pack(&text, &mut calls);
+        list.push(match kind {
+            AP_RR73_REPORT => Apriori { kind: AP_RR73, message: message | 1 << (MSG_BITS - I3_BIT), known },  // the number after that of RRR
+            _ => Apriori { kind, message, known },
+        });
     }
     list
 }
@@ -651,6 +655,15 @@ pub fn known(my_call: &str, his_call: &str, qso_state: usize) -> Vec<Apriori> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ways_to_send_rr73() {
+        let known = known("LY1H", "K1ABC", 3);
+        let messages: Vec<_> = known.iter().filter(|a| a.kind == AP_RR73).map(|a| a.message).collect();
+        assert_eq!(messages.len(), 2);
+        assert_ne!(messages[0], messages[1]);
+        for message in messages { assert_eq!(unpack(message, &Callsigns::new(), "", "").unwrap().0, "LY1H K1ABC RR73"); }
+    }
 
     /// Any 77 bits can arrive. They must not make the decoder fail.
     #[test]

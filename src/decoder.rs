@@ -47,7 +47,7 @@ pub enum QsoState {
 ///
 /// ```
 /// use express8rust::{DecodeOptions, Depth};
-/// let options = DecodeOptions { depth: Depth::Deep, refine_fix: true, ..Default::default() };
+/// let options = DecodeOptions { depth: Depth::Deep, extra_deep: true, ..Default::default() };
 /// ```
 #[derive(Clone, Debug)]
 pub struct DecodeOptions {
@@ -59,7 +59,10 @@ pub struct DecodeOptions {
     pub high_frequency: i32,
     /// Signals within 10 Hz of this frequency are tried first.
     pub qso_frequency: i32,
-    /// Repeat the last stages with a corrected time refinement, which only adds messages. Not at depth Fast.
+    /// Decode weaker signals. This takes longer. Not at depth Fast.
+    pub extra_deep: bool,
+    /// Repeat the last stages with a corrected time refinement, which only adds messages. Not at depth Fast. Part of extra_deep
+    /// at depth Deep.
     pub refine_fix: bool,
     /// Use what is known about the contact to decode weaker signals.
     pub apriori: bool,
@@ -78,6 +81,7 @@ impl Default for DecodeOptions {
             low_frequency: BAND_LOW,
             high_frequency: BAND_HIGH,
             qso_frequency: QSO_FREQ,
+            extra_deep: false,
             refine_fix: false,
             apriori: false,
             my_call: String::new(),
@@ -142,7 +146,8 @@ impl Sample for f32 {
 /// signals from fresh audio; decode what is left. Each decoding stage makes up to 3 passes of search, decode every candidate,
 /// subtract the signals found. With `refine_fix` the last two stages are repeated. The second round starts again from the
 /// decodes of the first stage, subtracts them with the corrected time refinement, and reports only messages that the first
-/// round did not. The first round is not affected by it, so nothing it decodes can be lost.
+/// round did not. The first round is not affected by it, so nothing it decodes can be lost. With `extra_deep` the first round
+/// has the corrected refinement and the second round, at depth Deep, the other one.
 ///
 /// All candidates of a pass see the same audio, so they are decoded in parallel. Their results are then used in the order of
 /// the candidates, so the messages do not depend on the number of threads.
@@ -169,6 +174,7 @@ pub struct Decoder {
 /// The settings that all stages share.
 struct Settings {
     depth: i32,
+    extra_deep: bool,
     range: (i32, i32),
     qso_freq: i32,
     my_call: String,
@@ -236,6 +242,7 @@ impl Decoder {
         let call = |text: &str| text.trim().to_uppercase();
         let settings = Settings {
             depth: options.depth as i32,
+            extra_deep: options.extra_deep && options.depth != Depth::Fast,
             range: limit_band(options.low_frequency, options.high_frequency),
             qso_freq: options.qso_frequency,
             my_call: call(&options.my_call),
@@ -251,23 +258,25 @@ impl Decoder {
         if options.depth == Depth::Fast {
             self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, false);
         } else {
-            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, false);
+            let (extra_deep, deep) = (settings.extra_deep, options.depth == Depth::Deep);
+            self.passes(&settings, PASSES_FULL, if extra_deep { SYNCMIN_TRACK } else { SYNCMIN_EARLY }, &[], 0, false);
             let early = self.signals.len();
             self.last_stages(&settings, early, &apriori, false);
             // The second round would do nothing new if no signal of the first stage is refined.
-            let refined = options.depth == Depth::Deep || self.signals[..early].iter().any(|signal| !is_early(signal));
-            if options.refine_fix && refined { self.last_stages(&settings, early, &apriori, true); }
+            let refined = extra_deep || deep || self.signals[..early].iter().any(|signal| !is_early(signal));
+            if (options.refine_fix || extra_deep && deep) && refined { self.last_stages(&settings, early, &apriori, true); }
         }
         std::mem::take(&mut self.messages)
     }
 
-    /// The middle and the full stage. early: how many signals the first stage found. fix: is this the second round?
-    fn last_stages(&mut self, settings: &Settings, early: usize, apriori: &[Apriori], fix: bool) {
-        let deep = settings.depth == DEPTH_DEEP;
-        if deep || !fix {                                     // else this stage refines nothing, so it is the same in both rounds
+    /// The middle and the full stage. early: how many signals the first stage found.
+    fn last_stages(&mut self, settings: &Settings, early: usize, apriori: &[Apriori], second_round: bool) {
+        let (extra_deep, deep) = (settings.extra_deep, settings.depth == DEPTH_DEEP);
+        let (refine, fix) = (extra_deep || deep, extra_deep != second_round);
+        if refine || !second_round {                          // else this stage refines nothing, so it is the same in both rounds
             self.middle.copy_from_slice(&self.received);
             for signal in self.signals[..early].iter().filter(|signal| is_early(signal)) {
-                self.subtractor.remove(&self.workers, &mut self.middle, signal, deep, fix);
+                self.subtractor.remove(&self.workers, &mut self.middle, signal, refine, fix);
             }
         }
         // continue from there, with the end as received
@@ -277,7 +286,8 @@ impl Decoder {
         for signal in self.signals[..early].iter().filter(|signal| !is_early(signal)) {
             self.subtractor.remove(&self.workers, &mut self.audio, signal, true, fix);
         }
-        self.passes(settings, PASSES_FULL, if deep { SYNCMIN_DEEP } else { SYNCMIN_NORMAL }, apriori, early, fix);
+        let threshold = if extra_deep { SYNCMIN_TRACK } else if deep { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
+        self.passes(settings, PASSES_FULL, threshold, apriori, early, second_round);
     }
 
     /// Decodes and subtracts the signals in the audio.
@@ -299,8 +309,15 @@ impl Decoder {
             let Some(mut candidates) = candidates else { return };
             if self.sync.is_none() { self.sync = Some(self.search.curve(threshold)); }
 
-            candidates.retain(|candidate| !self.band.would_fail(candidate, depth));
-            let context = Context { band: &self.band, depth, calls: &self.callsigns, apriori, qso_freq: settings.qso_freq };
+            candidates.retain(|candidate| !self.band.would_fail(candidate, depth, !apriori.is_empty()));
+            let context = Context {
+                band: &self.band,
+                depth,
+                extra_deep: settings.extra_deep,
+                calls: &self.callsigns,
+                apriori,
+                qso_freq: settings.qso_freq,
+            };
             let (noise, demodulators) = (&self.search.noise, &self.demodulators);
             let results = self.workers.run(candidates.iter().collect(), |candidate, worker| {
                 let level = noise[(candidate.freq/SPEC_DF + 0.5).floor() as usize - 1];

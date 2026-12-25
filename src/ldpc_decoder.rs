@@ -11,6 +11,16 @@ pub type SoftBits = [f32; BIT_PAD];
 /// 1 for each bit that is certain, else 0.
 pub type KnownBits = [u8; LDPC_N];
 
+/// What the ordered-statistics decoding tries if belief propagation finds nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tries {
+    Nothing,
+    /// The soft bits as received.
+    Received,
+    /// This many sums of belief propagation.
+    Sums(usize),
+}
+
 /// Working memory. An object is for one thread.
 pub struct LdpcDecoder {
     /// The codeword found, one byte per bit.
@@ -18,26 +28,28 @@ pub struct LdpcDecoder {
     /// Number of bits corrected, and their weight.
     pub errors: i32,
     pub distance: f32,
+    /// The soft bits of round BP_LEARNT of belief propagation, if it got that far.
+    pub learnt: SoftBits,
     /// The sums of the soft bits after the first rounds of belief propagation.
-    kept: [SoftBits; OSD_TRIES_DEEP],
+    kept: [SoftBits; OSD_MAX_TRIES],
     osd: Osd,
 }
 
 impl LdpcDecoder {
     pub fn new() -> Self {
-        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, kept: [[0.0; BIT_PAD]; OSD_TRIES_DEEP], osd: Osd::new() }
+        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, learnt: [0.0; BIT_PAD], kept: [[0.0; BIT_PAD]; OSD_MAX_TRIES], osd: Osd::new() }
     }
 
     /// Returns whether a codeword was found. Soft bits are positive for 1.
-    pub fn decode(&mut self, soft: &SoftBits, known: &KnownBits, depth: i32) -> bool {
-        let tries = if depth == DEPTH_DEEP { OSD_TRIES_DEEP } else { 0 };
+    pub fn decode(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries) -> bool {
+        let sums = if let Tries::Sums(count) = tries { count } else { 0 };
         (self.errors, self.distance) = (0, 0.0);
-        if self.belief_propagation(soft, known, tries) {
+        if self.belief_propagation(soft, known, sums) {
             let wrong = |(bit, soft): (&u8, &f32)| if *bit != 0 { *soft < 0.0 } else { *soft > 0.0 };
             self.errors = self.word.iter().zip(soft).filter(|pair| wrong(*pair)).count() as i32;
         } else {
-            if depth == DEPTH_NORMAL { self.errors = self.osd.run(soft, known, &mut self.word); }
-            for t in 0..tries {
+            if tries == Tries::Received { self.errors = self.osd.run(soft, known, &mut self.word); }
+            for t in 0..sums {
                 if self.errors <= 0 { self.errors = self.osd.run(&self.kept[t], known, &mut self.word); }
             }
             if self.errors <= 0 { return false; }
@@ -66,6 +78,7 @@ impl LdpcDecoder {
             if any_known { for i in 0..LDPC_N { if known[i] != 0 { z[i] = input[i]; } } }
             for i in 0..LDPC_N { sum[i] += z[i]; }
             if round > 0 && round <= keep { self.kept[round - 1] = sum; }
+            if round == BP_LEARNT { self.learnt[..LDPC_N].copy_from_slice(&z[..LDPC_N]); }
 
             for (v, bit) in to_check.iter_mut().zip(&TABLES.check_bit) { *v = z[*bit as usize]; }
             let mut unsatisfied = 0;
@@ -277,7 +290,7 @@ impl Osd {
         // order 0: the difference between the word as encoded again and the hard decisions
         let start = (0..LDPC_K).filter(|r| is_set(&hard, *r)).fold(hard, |bits, r| xor(bits, self.row(r)));
         let mut best = Best { bits: start, distance: self.weight_of(start, 0.0, f32::INFINITY) };
-        for i in (0..free.len()).rev() { self.try_pairs(start, &free[..=i], &tests, &mut best); }
+        for i in (0..free.len()).rev() { self.try_pairs(start, &free[..=i], &tests, regular, &mut best); }
         self.try_triples(start, &free, &tests, regular, &mut best);
 
         let errors: u32 = best.bits.iter().map(|b| b.count_ones()).sum();
@@ -286,20 +299,24 @@ impl Osd {
         if is_valid(word) { errors as i32 } else { -(errors as i32) }
     }
 
-    /// Flips the last of the free bits, alone and with each one before it.
-    fn try_pairs(&self, start: Bits, free: &[usize], tests: &[u64], best: &mut Best) {
+    /// Flips the last of the free bits, alone and with each one before it. If regular, the information bits differ in the
+    /// flipped ones only, so their weight is known.
+    fn try_pairs(&self, start: Bits, free: &[usize], tests: &[u64], regular: bool, best: &mut Best) {
         const PARITY_OF_1: u64 = u64::MAX << SHIFT;
         let Some((&a, before)) = free.split_last() else { return };
+        let weight = |bits: Bits, flipped: f32, limit: f32| {
+            if regular { self.weight_of([0, bits[1] & PARITY_OF_1, bits[2]], flipped, limit) } else { self.weight_of(bits, 0.0, limit) }
+        };
         let one = xor(start, self.row(a));
         let pattern = parity(&one) & TEST;
         if pattern.count_ones() < OSD_MAX_ERRORS {
-            best.offer(one, self.weight_of([0, one[1] & PARITY_OF_1, one[2]], self.w[a], best.distance));
+            best.offer(one, weight(one, self.w[a], best.distance));
         }
         for (&b, test) in before.iter().zip(tests).rev() {
             if (pattern ^ test).count_ones() + 2 > OSD_MAX_ERRORS { continue; }
             let two = xor(one, self.row(b));
             let sum = self.w[a] + if is_set(&two, b) { self.w[b] } else { 0.0 };
-            best.offer(two, self.weight_of([0, two[1] & PARITY_OF_1, two[2]], sum, best.distance));
+            best.offer(two, weight(two, sum, best.distance));
         }
     }
 

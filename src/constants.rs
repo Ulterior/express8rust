@@ -110,6 +110,7 @@ pub const QSO_NEAR: f32 = 10.0;                         //   ... with everything
 pub const SYNCMIN_EARLY: f32 = 2.0;                     // threshold for candidates
 pub const SYNCMIN_NORMAL: f32 = 1.6;
 pub const SYNCMIN_DEEP: f32 = 1.3;
+pub const SYNCMIN_TRACK: f32 = 1.3;                     // with the channel tracker
 pub const SYNC_LAG_MAX: i32 = 62;
 pub const SYNC_LAG_NEAR: i32 = 10;
 pub const SYNC_LAG_START: i32 = 12;                     // lag 0 is a start 0.5 s into the slot
@@ -157,12 +158,58 @@ pub const BP_STALL: usize = 5;                          // give up after this ma
 pub const BP_MIN_ITER: usize = 10;                      //   ... but not before this one
 pub const BP_MIN_CHECKS: usize = 15;                    //   ... nor with so few checks unsatisfied
 
+pub const BP_LEARNT: usize = 6;                         // the round that tells the channel tracker what it has
+                                                        // learnt. If it does not converge, later ones are chaotic:
+                                                        // rounding would change the messages
+
 // ordered-statistics decoding
-pub const OSD_TRIES_DEEP: usize = 2;                    // sets of soft bits tried at depth 3
+pub const OSD_TRIES_DEEP: usize = 2;                    // sums of belief propagation tried at depth 3 ...
+pub const OSD_MAX_TRIES: usize = 3;                     //   ... and with the channel tracker, too
 pub const OSD_PIVOT_EXTRA: usize = 20;                  // columns past LDPC_K searched for a pivot
 pub const OSD_TEST_BITS: usize = 40;                    // parity bits looked at first ...
 pub const OSD_MAX_ERRORS: u32 = 12;                     //   ... and the most errors allowed in them
 pub const OSD_HASH_BITS: usize = 14;                    // parity bits hashed to find triples
+
+// channel tracker, see tracker.rs. The gain of the channel is one of TRACK_LEVELS amplitudes and TRACK_PHASES phases.
+pub const TRACK_PHASES: usize = 16;
+pub const TRACK_LEVELS: usize = 3;
+pub const TRACK_OFFSET: f64 = 0.2;                      // one frequency offset: radians per symbol, 0.2 Hz
+// Models of the channel: with fast fading, slow fading, a phase that says next to nothing, and no fading.
+pub const TRACK_FAST_STEP: f32 = 0.8;                   // how much the phase wanders per symbol: standard deviation ...
+pub const TRACK_SLOW_STEP: f32 = 0.4;
+pub const TRACK_LOOSE_STEP: f32 = 3.0;
+pub const TRACK_STEADY_STEP: f32 = 0.2;
+pub const TRACK_FAST_STAY: f32 = 0.5;                   //   ... and the probability that the amplitude stays
+pub const TRACK_SLOW_STAY: f32 = 0.7;
+pub const TRACK_LOOSE_STAY: f32 = 0.5;
+pub const TRACK_SLOW_OFFSETS: i32 = 1;                  // frequency offsets each way
+pub const TRACK_STEADY_OFFSETS: i32 = 5;
+pub const TRACK_TAP_MIN: f64 = 1e-4;                    // less likely steps are left out
+pub const TRACK_ROUNDS: usize = 2;                      // rounds with what the error correction has learnt ...
+pub const TRACK_FEEDBACK: f32 = 0.8;                    //   ... and the share of it that is used
+pub const TRACK_FEEDBACK_MAX: f32 = 8.0;
+pub const TRACK_KNOWN: f32 = 20.0;                      // log-likelihood ratio of a bit that is known a priori
+pub const TRACK_OSD_TRIES: usize = 2;
+pub const TRACK_UNLIKELY: f32 = 5.0;                    // models this much (e^5) less likely than the best are left out
+pub const TRACK_SNR_MIN: f32 = 0.5;                     // signal to noise in a tone is taken as at least this ...
+pub const TRACK_SNR_MAX: f32 = 40.0;                    //   ... and at most this
+pub const TRACK_LOG_MIN: f32 = -80.0;                   // logarithm of the least likelihood of a symbol
+// The numbers of the tracker have to stay above the least normal one, 1e-38, below which processors are very slow. So the
+// likelihoods, which go down to e^-80, are multiplied by a power of 2, and gains that are less likely than this are left out.
+pub const TRACK_SCALE: f32 = (1u128 << 110) as f32;
+pub const TRACK_GAIN_MIN: f32 = 1e-32;
+pub const TRACK_PULSE: f32 = 2.2;                       // a symbol with this many times the usual noise was hit by a pulse
+pub const TRACK_WEAK_TONES: f32 = 6.4;                  // mean noise of the tones but the strongest, in units of one tone
+pub const TRACK_TONE_NOISE_MIN: f32 = 0.8;              // least noise of one tone, relative to the mean
+// what a candidate has to reach: log of its probability against noise alone
+pub const TRACK_QUICK: f32 = 15.0;                      // in the quick test
+pub const TRACK_FIRST: f32 = 12.0;                      // with the first model
+pub const TRACK_ALL: f32 = 25.0;                        // with all models
+// A message with many errors has to explain the recording better than chance, less a margin, as no model of the channel is
+// exact: this much, and this share of the evidence for a signal.
+pub const TRACK_CHECK_ERRORS: i32 = 24;
+pub const TRACK_CHECK_SLACK: f32 = 10.0;
+pub const TRACK_CHECK_SHARE: f32 = 0.01;
 
 // a-priori decoding: the types of known message
 pub const AP_CQ: i32 = 1;                               // CQ ??? ???
@@ -170,11 +217,14 @@ pub const AP_MYCALL: i32 = 2;                           // MyCall ??? ???
 pub const AP_BOTH_CALLS: i32 = 3;                       // MyCall DxCall ???
 pub const AP_RRR: i32 = 4;                              // MyCall DxCall RRR
 pub const AP_73: i32 = 5;
-pub const AP_RR73: i32 = 6;
+pub const AP_RR73: i32 = 6;                             // sent as a locator, as most programs do
+pub const AP_RR73_REPORT: i32 = 7;                      // sent as a report, as WSJT-X does from version 3.3 on; counts
+                                                        // as AP_RR73
 /// The types tried in each state of a contact.
 pub const AP_TYPES: [&[i32]; 6] = [
-    &[AP_CQ, AP_MYCALL], &[AP_MYCALL, AP_BOTH_CALLS], &[AP_MYCALL, AP_BOTH_CALLS], &[AP_BOTH_CALLS, AP_RRR, AP_73, AP_RR73],
-    &[AP_BOTH_CALLS, AP_RRR, AP_73, AP_RR73], &[AP_BOTH_CALLS, AP_CQ, AP_MYCALL],
+    &[AP_CQ, AP_MYCALL], &[AP_MYCALL, AP_BOTH_CALLS], &[AP_MYCALL, AP_BOTH_CALLS], 
+    &[AP_BOTH_CALLS, AP_RRR, AP_73, AP_RR73, AP_RR73_REPORT], &[AP_BOTH_CALLS, AP_RRR, AP_73, AP_RR73, AP_RR73_REPORT],
+    &[AP_BOTH_CALLS, AP_CQ, AP_MYCALL],
 ];
 pub const AP_WIDTH: f32 = 75.0;                         // Hz around the QSO frequency
 pub const AP_LLR_GAIN: f32 = 1.01;
@@ -369,7 +419,8 @@ pub const VALUE_OFF: &str = "off";
 
 // decoder
 pub const OPT_PNG: &str = "--png";
-pub const OPT_REFINE_FIX: &str = "--refine-fix";
+pub const OPT_EXTRA_DEEP: &str = "--extra-deep";
+pub const OPT_REFINE_FIX: &str = "--refine-fix";        // for command lines made for earlier versions
 pub const OPT_THREADS: &str = "--threads";
 pub const EXT_WAV: &str = ".wav";
 pub const EXT_PNG: &str = ".png";
@@ -535,6 +586,22 @@ pub const HALF_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;    // cos 45
 pub const DB_PER_BEL: f32 = 10.0;                       // dB = 10 log10(ratio) ...
 pub const BEL_PER_DB: f32 = 0.1;                        //   ... and ratio = 10^(dB/10)
 pub const PERCENT: f32 = 0.01;
+pub const TINY: f32 = 1e-37;                            // a probability that is as good as 0, but has a logarithm
+pub const TINY_PRODUCT: f64 = 1e-200;                   // products of probabilities go into a logarithm below this
+
+// e^x = 2^n e^f with f = x - n ln 2, where e^f = 1 + f + f^2/2 + EXP_X3 f^3 + EXP_X4 f^4
+pub const EXP_X3: f32 = 1.66666667e-1;
+pub const EXP_X4: f32 = 4.31e-2;                        // a little more than 1/24, for the terms left out
+pub const ONE_OVER_LN_2: f32 = std::f32::consts::LOG2_E;
+pub const LN_2_A: f32 = 0.693359375;                    // ln 2 in two parts, so that n LN_2_A is exact
+pub const LN_2_B: f32 = -2.12194440e-4;
+pub const LN_2: f64 = std::f64::consts::LN_2;
+pub const SQRT_2: f64 = std::f64::consts::SQRT_2;
+pub const FLOAT_TO_INT: f32 = 12582912.0;               // 1.5 2^23: a small number added to it is rounded to a whole one
+pub const FLOAT_EXP_SHIFT: i32 = 23;                    // the exponent in the bits of a float
+pub const DOUBLE_EXP_SHIFT: u32 = 52;                   // the same for a double, its offset and the bits of the fraction
+pub const DOUBLE_EXP_BIAS: i32 = 1023;
+pub const DOUBLE_FRACTION: u64 = (1 << DOUBLE_EXP_SHIFT) - 1;
 
 // tanh x = x (P1 + P3 x^2 + ... + P13 x^12)/(Q0 + Q2 x^2 + Q4 x^4 + Q6 x^6) for |x| <= TANH_LIMIT; beyond it tanh is 1 to
 // float accuracy

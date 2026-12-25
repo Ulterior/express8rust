@@ -9,7 +9,7 @@ use super::{Stop, from_latin1, to_latin1};
 use crate::constants::*;
 use crate::{DecodeOptions, Decoder, Depth, Message, Spectrogram, SpectrogramOptions, SyncCurve, Wav, WavError};
 
-const USAGE: &str = "usage: express8rust-decode <wav> [depth] [hashtable_file] [--png[=FILE]] [--refine-fix] [--threads N]";
+const USAGE: &str = "usage: express8rust-decode <wav> [depth] [hashtable_file] [--png[=FILE]] [--extra-deep] [--threads N]";
 
 fn bad_usage(message: &str) -> Stop {
     Stop::new(EXIT_USAGE, format!("{message}\n{USAGE}"))
@@ -18,10 +18,11 @@ fn bad_usage(message: &str) -> Stop {
 /// Runs the program. The arguments are without its name.
 pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Stop> {
     let begin = Instant::now();
-    let (mut picture, mut threads_text, mut refine_fix, mut words) = (None, None, false, Vec::new());
+    let (mut picture, mut threads_text, mut extra_deep, mut refine_fix, mut words) = (None, None, false, false, Vec::new());
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.split_once('=').unwrap_or((&arg, "")) {
+            (OPT_EXTRA_DEEP, "") => extra_deep = true,
             (OPT_REFINE_FIX, "") => refine_fix = true,
             (OPT_PNG, file) => picture = Some(file.to_string()),
             (OPT_THREADS, _) if !arg.contains('=') => threads_text = Some(args.next().unwrap_or_default()),
@@ -33,6 +34,8 @@ pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dy
     let picture = env::var(ENV_SPECTROGRAM).ok().or(picture);
     let Some(file) = words.first() else { return Err(Stop::new(EXIT_USAGE, USAGE)) };
     let depth = match words.get(1).map(String::as_str) {
+        None if extra_deep => Depth::Normal,
+        Some("1") if extra_deep => return Err(bad_usage(&format!("{OPT_EXTRA_DEEP} needs depth 2 or 3"))),
         None | Some("1") => Depth::Fast,
         Some("2") => Depth::Normal,
         Some("3") => Depth::Deep,
@@ -55,7 +58,7 @@ pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dy
     let mut decoder = threads.map_or_else(Decoder::new, Decoder::with_threads);
     let call_file = words.get(2);
     if let Some(table) = call_file.and_then(|name| fs::read(name).ok()) { decoder.callsigns.load(&from_latin1(&table)); }
-    let mut messages = decoder.decode(samples, &DecodeOptions { depth, refine_fix, ..Default::default() });
+    let mut messages = decoder.decode(samples, &DecodeOptions { depth, extra_deep, refine_fix, ..Default::default() });
     messages.truncate(MAX_RESULTS);
 
     let mut text = String::from(CSV_HEADER);
