@@ -1,0 +1,59 @@
+express8rust - FT8 decoder and encoder in Rust
+https://github.com/Ulterior/express8rust
+
+Copyright (C) 2026 Leo, LY1H
+
+This program is free software: you can redistribute it and/or modify it under the
+terms of version 3 of the GNU General Public License, as published by the Free
+Software Foundation. It comes WITHOUT ANY WARRANTY. The full text is in the file
+LICENSE.
+
+
+Where it comes from
+-------------------
+
+express8rust is a translation of express8c to Rust, made in 2026:
+https://github.com/Ulterior/express8c
+
+express8c is a modified version of express8, an open-source FT8 encoder/decoder by Eric
+Urban (hydrogen18), hosted on Codeberg: https://codeberg.org/hydrogen18/express8
+express8 wraps heavily modified source code from WSJT-X 2.6.1 in a C layer.
+
+WSJT-X is by Joe Taylor, K1JT, and the WSJT Development Group:
+https://wsjt.sourceforge.io
+
+    The algorithms, source code, look-and-feel of WSJT-X and related programs, and
+    protocol specifications for the modes FSK441, FST4, FT8, JT4, JT6M, JT9, JT65,
+    JTMS, QRA64, Q65, MSK144 are Copyright (C) 2001-2023 by one or more of the
+    following authors: Joseph Taylor, K1JT; Bill Somerville, G4WJS; Steven Franke,
+    K9AN; Nico Palermo, IV3NWV; Greg Beam, KI7MT; Michael Black, W9MDB; Edson
+    Pereira, PY2SDR; Philip Karn, KA9Q; and other members of the WSJT Development
+    Group.
+
+
+Libraries in use
+----------------
+
+They are not part of this repository. Cargo downloads them, and the programs contain
+them:
+
+  - RustFFT by Allen Welkie and Elliott Mahler, for the Fourier transforms, under the
+    MIT or Apache 2.0 license: https://github.com/ejmahler/RustFFT
+  - wide by Lokathor, for vectors, under the Zlib, MIT or Apache 2.0
+    license: https://github.com/Lokathor/wide
+  - Rayon by the Rayon developers, for threads, under the MIT or Apache 2.0
+    license: https://github.com/rayon-rs/rayon
+  - png by the image-rs developers, for picture files, under the MIT or Apache 2.0
+    license: https://github.com/image-rs/image-png
+
+
+Additional terms
+----------------
+
+Under section 7(b) and 7(c) of the GNU General Public License, version 3, these terms
+apply to the parts of express8rust written by Leo, LY1H:
+
+  - Copies and modified versions must keep the credits in this file, including the
+    links to express8rust, express8c, express8 and WSJT-X.
+  - Modified versions must be clearly marked as changed, and must not be presented as
+    the original.

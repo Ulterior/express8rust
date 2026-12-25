@@ -1,0 +1,339 @@
+// Part of express8rust. License: GPL-3.0-only, see LICENSE; credits and additional terms: see NOTICE.
+//! Demodulates and decodes one candidate.
+
+use rustfft::num_complex::Complex32;
+
+use crate::band::{Band, Failure};
+use crate::callsigns::Callsigns;
+use crate::constants::*;
+use crate::fft::{Transform, ZERO};
+use crate::ldpc_code::{self, Message, message_of};
+use crate::ldpc_decoder::{KnownBits, LdpcDecoder, SoftBits};
+use crate::message;
+use crate::search::Candidate;
+use crate::simd::{all, f32x4, f32x8, larger, largest, load, split, store, sum};
+use crate::tables::TABLES;
+
+/// A decoded signal.
+pub struct Signal {
+    pub message: Message,
+    pub tones: [u8; SYMBOLS],
+    pub freq: f32,
+    /// Start in s from the beginning of the recording.
+    pub time: f32,
+    pub snr: f32,
+    pub sync: f32,
+    pub errors: i32,
+    pub distance: f32,
+    pub apriori: i32,
+}
+
+/// A message that is partly known.
+pub struct Apriori {
+    pub kind: i32,
+    pub message: Message,
+    pub known: KnownBits,
+}
+
+/// What all candidates of a pass share.
+pub struct Context<'a> {
+    pub band: &'a Band,
+    pub depth: i32,
+    pub calls: &'a Callsigns,
+    pub apriori: &'a [Apriori],
+    pub qso_freq: i32,
+}
+
+/// Working memory. An object is for one thread; several of them work at once and only read what they share.
+pub struct Demodulator {
+    fft: Transform,
+    ldpc: LdpcDecoder,
+    z: Vec<Complex32>,
+    /// The signal at 200 samples per second.
+    re: Vec<f32>,
+    im: Vec<f32>,
+    /// Power of each tone of each symbol.
+    power: [[f32; TONES]; SYMBOLS],
+    /// Amplitudes, in the order of the bits they stand for.
+    amplitude: [(f32x8, f32x8); SYMBOLS],
+    /// Soft bits: from 1, 2 and 3 symbols, and ratios.
+    soft: [SoftBits; LLR_SETS],
+}
+
+impl Demodulator {
+    pub fn new() -> Self {
+        Self {
+            fft: Transform::backward(DOWN_FFT),
+            ldpc: LdpcDecoder::new(),
+            z: vec![ZERO; DOWN_FFT],
+            re: vec![0.0; DOWN_SAMPLES + LANES],
+            im: vec![0.0; DOWN_SAMPLES + LANES],
+            power: [[0.0; TONES]; SYMBOLS],
+            amplitude: [(all(0.0), all(0.0)); SYMBOLS],
+            soft: [[0.0; BIT_PAD]; LLR_SETS],
+        }
+    }
+
+    /// Returns the signal, or why there is none. noise: its power in a bin of the sync search
+    pub fn decode(&mut self, candidate: &Candidate, noise: f32, context: &Context) -> Result<Signal, Failure> {
+        const MIDDLE: usize = FREQ_OFFSETS/2;
+        let mut freq = candidate.freq;
+        self.downsample(context.band, freq);
+        // time within +-50 ms, then frequency within +-2.5 Hz
+        let nominal = ((candidate.time + NOMINAL_START)*DOWN_RATE as f32 + 0.5).floor() as i32;
+        let mut start = 0;
+        let mut most = 0.0;
+        for i in nominal - TIME_SEARCH..=nominal + TIME_SEARCH {
+            let power = self.sync_power(i, MIDDLE);
+            if power > most { (most, start) = (power, i); }
+        }
+        let mut offset = MIDDLE;
+        most = 0.0;
+        for f in 0..FREQ_OFFSETS {
+            let power = self.sync_power(start, f);
+            if power > most { (most, offset) = (power, f); }
+        }
+        if offset != MIDDLE {
+            freq += (offset as f32 - MIDDLE as f32)*FREQ_STEP;
+            self.downsample(context.band, freq);
+        }
+        // time again, within +-20 ms
+        most = f32::MIN;
+        for i in start - TIME_REFINE..=start + TIME_REFINE {
+            let power = self.sync_power(i, MIDDLE);
+            if power > most { (most, start) = (power, i); }
+        }
+        let time = (start - 1) as f32*(1.0/DOWN_RATE as f32);
+
+        let good = self.sync_symbols(start);
+        if good <= SYNC_REJECT { return Err(Failure::Sync); }
+        self.soft_bits(start);
+        let mut attempt = |soft: &SoftBits, known: &KnownBits, kind: i32| {
+            if !self.ldpc.decode(soft, known, context.depth) { return None; }
+            let message = message_of(&self.ldpc.word);
+            message::unpack(message, context.calls, "", "")?;
+            Some((message, self.ldpc.errors, self.ldpc.distance, kind))
+        };
+        let found = self.soft.iter().find_map(|soft| attempt(soft, &[0; LDPC_N], 0)).or_else(|| {
+            context.apriori.iter().find_map(|apriori| {
+                if apriori.kind >= AP_BOTH_CALLS && (freq - context.qso_freq as f32).abs() > AP_WIDTH { return None; }
+                attempt(&with_known(&self.soft[0], apriori), &apriori.known, apriori.kind)
+            })
+        });
+        let Some((message, errors, distance, apriori)) = found else {
+            return Err(if context.apriori.is_empty() { Failure::Decode } else { Failure::TryAgain });
+        };
+        let tones = ldpc_code::tones(message);
+        let snr = self.snr(&tones, noise);
+        if good <= SYNC_WEAK && snr < SNR_MIN { return Err(Failure::TryAgain); }    // too weak to be believed
+        Ok(Signal { message, tones, freq, time, snr: snr.max(SNR_MIN), sync: candidate.sync, errors, distance, apriori })
+    }
+
+    /// Cuts the band freq - 1.5 ... freq + 8.5 tones out of the spectrum of the recording, moves freq to zero and transforms
+    /// back: 2812 samples, 200 per second.
+    fn downsample(&mut self, band: &Band, freq: f32) {
+        let bin = |freq: f32| (freq/(SAMPLE_RATE as f32/BAND_FFT as f32) + 0.5).floor() as usize;
+        let (zero, last, first) = (bin(freq), bin(freq + BAND_ABOVE*BAUD), bin(freq - BAND_BELOW*BAUD));
+        let (count, below) = (last - first + 1, zero - first); // the first ones are negative frequencies
+        let place = |q: usize| if q < below { DOWN_FFT - below + q } else { q - below };
+        self.z[count - below..DOWN_FFT - below].fill(ZERO);
+        let part = band.re()[first..=last].iter().zip(&band.im()[first..=last]).map(|(re, im)| Complex32::new(*re, *im));
+        for (q, value) in part.enumerate() { self.z[place(q)] = value; }
+        for (q, taper) in TABLES.taper.iter().rev().enumerate() {             // both edges are tapered over 6.25 Hz
+            self.z[place(q)] *= *taper;
+            self.z[place(count - 1 - q)] *= *taper;
+        }
+        self.fft.run(&mut self.z);
+        let scale = all(1.0/(BAND_FFT as f32*DOWN_FFT as f32).sqrt());
+        for i in (0..DOWN_SAMPLES).step_by(LANES) {
+            let (re, im) = split(&self.z, i);
+            store(re*scale, &mut self.re, i);
+            store(im*scale, &mut self.im, i);
+        }
+    }
+
+    /// Where a symbol is, if all of it is in the recording.
+    fn place(start: i32, symbol: usize) -> Option<usize> {
+        let at = start + (symbol*DOWN_SYMBOL) as i32;
+        (0..=(DOWN_SAMPLES - DOWN_SYMBOL) as i32).contains(&at).then_some(at as usize)
+    }
+
+    /// Power in the 21 sync tones, if the signal starts at this sample.
+    fn sync_power(&self, start: i32, offset: usize) -> f32 {
+        let mut total = 0.0;
+        let tones = TABLES.costas_r[offset].chunks_exact(DOWN_SYMBOL).zip(TABLES.costas_i[offset].chunks_exact(DOWN_SYMBOL));
+        for (i, (cr, ci)) in tones.enumerate() {
+            for a in 0..COSTAS_ARRAYS {
+                let Some(at) = Self::place(start, i + a*COSTAS_STEP) else { continue };
+                let (re, im) = (&self.re[at..at + DOWN_SYMBOL], &self.im[at..at + DOWN_SYMBOL]);
+                let (mut zr, mut zi) = (all(0.0), all(0.0));
+                for k in (0..DOWN_SYMBOL).step_by(LANES) {
+                    let (ar, ai, br, bi) = (load(re, k), load(im, k), load(cr, k), load(ci, k));
+                    zr += ar*br + ai*bi;
+                    zi += ai*br - ar*bi;
+                }
+                let (r, q) = (sum(zr), sum(zi));
+                total += r*r + q*q;
+            }
+        }
+        total
+    }
+
+    // ---- demodulation ----------------------------------------------------------------------
+
+    fn demodulate(&mut self, start: i32, symbol: usize) {
+        let (r, i) = match Self::place(start, symbol) {
+            Some(at) => symbol_tones(&self.re[at..at + DOWN_SYMBOL], &self.im[at..at + DOWN_SYMBOL]),
+            None => ([0.0; TONES], [0.0; TONES]),
+        };
+        self.power[symbol] = std::array::from_fn(|t| r[t]*r[t] + i[t]*i[t]);
+        self.amplitude[symbol] = (f32x8::from_array(GRAY_MAP.map(|t| r[t])), f32x8::from_array(GRAY_MAP.map(|t| i[t])));
+    }
+
+    /// Demodulates the sync symbols. Returns how many have their strongest tone in the right place.
+    fn sync_symbols(&mut self, start: i32) -> usize {
+        let mut good = 0;
+        for a in 0..COSTAS_ARRAYS {
+            for (n, tone) in COSTAS.iter().enumerate() {
+                let k = n + a*COSTAS_STEP;
+                self.demodulate(start, k);
+                let power = &self.power[k];
+                let best = (1..TONES).fold(0, |best, t| if power[t] > power[best] { t } else { best });
+                good += (best == *tone) as usize;
+            }
+        }
+        good
+    }
+
+    /// Soft bits from the data symbols: for groups of 1, 2 and 3 symbols, the largest power of the sum of tone amplitudes
+    /// over all tone patterns with a bit set, compared with the same for the bit clear. The largest powers are kept per tone
+    /// of each symbol, which serves all its bits. A group that runs past the data borrows the next (sync) symbol, as in
+    /// WSJT-X.
+    fn soft_bits(&mut self, start: i32) {
+        const HALF: usize = DATA_SYMBOLS/2;
+        for h in 0..2 {
+            let (first, bit) = (COSTAS_LEN + h*COSTAS_STEP, h*HALF*SYMBOL_BITS);
+            for k in 0..HALF { self.demodulate(start, first + k); }
+            let [one, two, three, ratios] = &mut self.soft;
+            let amplitude = &self.amplitude[first..];
+            for k in 0..HALF {
+                let (r, i) = amplitude[k];
+                let (set, clear) = strongest(&(r*r + i*i).to_array());
+                for b in 0..SYMBOL_BITS {
+                    let (metric, most) = (set[b] - clear[b], larger(set[b], clear[b]));
+                    one[bit + SYMBOL_BITS*k + b] = metric;
+                    ratios[bit + SYMBOL_BITS*k + b] = if most > 0.0 { metric/most } else { 0.0 };
+                }
+            }
+            for k in (0..HALF).step_by(2) {
+                let ((r1, i1), (r2, i2)) = (amplitude[k], amplitude[k + 1]);
+                let (r1, i1) = (r1.to_array(), i1.to_array());
+                let (mut of_first, mut of_second) = ([0.0; TONES], all(-1.0));
+                for i in 0..TONES {
+                    let (a, b) = (all(r1[i]) + r2, all(i1[i]) + i2);
+                    let p = a*a + b*b;
+                    of_second = p.fast_max(of_second);
+                    of_first[i] = largest(p);
+                }
+                group_metrics(&[of_first, of_second.to_array()], two, bit + SYMBOL_BITS*k);
+            }
+            for k in (0..HALF).step_by(3) {
+                let ((r1, i1), (r2, i2), (r3, i3)) = (amplitude[k], amplitude[k + 1], amplitude[k + 2]);
+                let (r1, i1, r2, i2) = (r1.to_array(), i1.to_array(), r2.to_array(), i2.to_array());
+                let (mut of_first, mut of_second, mut of_third) = ([0.0; TONES], [all(-1.0); TONES], all(-1.0));
+                for i in 0..TONES {
+                    let mut row = all(-1.0);
+                    for j in 0..TONES {
+                        let (a, b) = (all(r1[i] + r2[j]) + r3, all(i1[i] + i2[j]) + i3);
+                        let p = a*a + b*b;
+                        row = p.fast_max(row);
+                        of_second[j] = p.fast_max(of_second[j]);
+                    }
+                    of_first[i] = largest(row);
+                    of_third = row.fast_max(of_third);
+                }
+                group_metrics(&[of_first, of_second.map(largest), of_third.to_array()], three, bit + SYMBOL_BITS*k);
+            }
+        }
+        for soft in &mut self.soft { normalize(soft); }
+    }
+
+    /// Signal-to-noise ratio in dB.
+    fn snr(&self, tones: &[u8; SYMBOLS], noise: f32) -> f32 {
+        let signal = self.power.iter().zip(tones).fold(0.0, |sum, (power, tone)| sum + power[*tone as usize]);
+        let ratio = signal/noise/SNR_NOISE_SCALE - 1.0;
+        DB_PER_BEL*(if ratio > SNR_RATIO_MIN { ratio } else { SNR_RATIO_FLOOR }).log10() - SNR_BANDWIDTH_DB
+    }
+}
+
+/// Bins 0 ... 7 of a DFT of 32 points: with n = a + 4b an FFT of 8 points over b, for the 4 values of a side by side, then a
+/// sum over a with twiddle factors.
+fn symbol_tones(re: &[f32], im: &[f32]) -> ([f32; TONES], [f32; TONES]) {
+    let at = |v: &[f32], b: usize| f32x4::from_array([v[4*b], v[4*b + 1], v[4*b + 2], v[4*b + 3]]);
+    let pair = |b: usize| {
+        let (r0, i0, r1, i1) = (at(re, b), at(im, b), at(re, b + 4), at(im, b + 4));
+        (r0 + r1, i0 + i1, r0 - r1, i0 - i1)
+    };
+    let half = f32x4::splat(HALF_SQRT2);
+    let ((s0r, s0i, d0r, d0i), (s1r, s1i, d1r, d1i), (s2r, s2i, d2r, d2i), (s3r, s3i, d3r, d3i)) = (pair(0), pair(1), pair(2), pair(3));
+    let (ar, ai, br, bi, cr, ci, dr, di) = (s0r + s2r, s0i + s2i, s1r + s3r, s1i + s3i, s0r - s2r, s0i - s2i, s1r - s3r, s1i - s3i);
+    let (mr, mi, pr, pi) = ((d1r - d3r)*half, (d1i - d3i)*half, (d1r + d3r)*half, (d1i + d3i)*half);
+    let (er, ei, fr, fi, gr, gi, hr, hi) = (d0r + d2i, d0i - d2r, mr + pi, mi - pr, d0r - d2i, d0i + d2r, pi - mr, -pr - mi);
+    let y = [(ar + br, ai + bi), (er + fr, ei + fi), (cr + di, ci - dr), (gr + hr, gi + hi),
+        (ar - br, ai - bi), (er - fr, ei - fi), (cr - di, ci + dr), (gr - hr, gi - hi)];
+    let turned: [(f32x4, f32x4); TONES] = std::array::from_fn(|k| {
+        let ((r, i), (c, s)) = (y[k], TABLES.tone_twiddle[k]);
+        (r*c - i*s, r*s + i*c)
+    });
+    let add = |v: f32x4| {
+        let [a, b, c, d] = v.to_array();
+        (a + c) + (b + d)
+    };
+    (turned.map(|y| add(y.0)), turned.map(|y| add(y.1)))
+}
+
+/// For each of the three bits of a tone number, the strongest amplitude with the bit set and with it clear, from the largest
+/// power m for each value of the number.
+#[inline(always)]
+fn strongest(m: &[f32; TONES]) -> ([f32; SYMBOL_BITS], [f32; SYMBOL_BITS]) {
+    let of = |a: usize, b: usize| larger(m[a], m[b]);
+    let (a01, a23, a45, a67) = (of(0, 1), of(2, 3), of(4, 5), of(6, 7));
+    let (a02, a13, a46, a57) = (of(0, 2), of(1, 3), of(4, 6), of(5, 7));
+    ([larger(a45, a67).sqrt(), larger(a23, a67).sqrt(), larger(a13, a57).sqrt()],
+        [larger(a01, a23).sqrt(), larger(a01, a45).sqrt(), larger(a02, a46).sqrt()])
+}
+
+/// The bits of a group of symbols, as far as there are data bits. bit: number of the first one
+fn group_metrics(m: &[[f32; TONES]], soft: &mut SoftBits, bit: usize) {
+    for (n, m) in m.iter().enumerate() {
+        let (set, clear) = strongest(m);
+        for b in 0..SYMBOL_BITS {
+            let at = bit + SYMBOL_BITS*n + b;
+            if at < LDPC_N { soft[at] = set[b] - clear[b]; }
+        }
+    }
+}
+
+/// Scales the soft bits to the same spread.
+fn normalize(soft: &mut SoftBits) {
+    let (mut total, mut squares) = (all(0.0), all(0.0));
+    for i in (0..BIT_PAD).step_by(LANES) {
+        let v = load(soft, i);
+        total += v;
+        squares += v*v;
+    }
+    let (mean, square) = (sum(total)/LDPC_N as f32, sum(squares)/LDPC_N as f32);
+    let variance = square - mean*mean;
+    let spread = (if variance > 0.0 { variance } else { square }).sqrt();
+    for v in &mut soft[..LDPC_N] { *v = LLR_SCALE*(*v/spread); }
+}
+
+/// The soft bits with the known ones made certain.
+fn with_known(soft: &SoftBits, apriori: &Apriori) -> SoftBits {
+    let most = soft[..LDPC_N].iter().fold(0.0, |most, v| larger(v.abs(), most))*AP_LLR_GAIN;
+    let mut result = *soft;
+    for i in (0..MSG_BITS).filter(|i| apriori.known[*i] != 0) {
+        result[i] = if apriori.message >> (MSG_BITS - 1 - i) & 1 != 0 { most } else { -most };
+    }
+    result
+}

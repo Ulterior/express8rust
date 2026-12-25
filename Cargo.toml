@@ -1,0 +1,27 @@
+[package]
+name = "express8rust"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+authors = ["Leo, LY1H"]
+description = "FT8 decoder and encoder in Rust: decodes 15-second recordings, makes signals and draws spectrograms"
+license = "GPL-3.0-only"
+repository = "https://github.com/Ulterior/express8rust"
+readme = "README.md"
+keywords = ["ft8", "wsjt-x", "ham-radio", "decoder", "encoder"]
+categories = ["science", "multimedia::audio", "command-line-utilities"]
+include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
+
+[dependencies]
+png = "0.18"        # picture files
+rayon = "1.12"      # threads
+rustfft = "6.4"     # Fourier transforms
+wide = "1.8"        # vectors
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
