@@ -41,11 +41,11 @@ Every message found before is still found.
 ST is 1 thread and MT4 is 4 threads, which share the 2 cores here. The times are averages per 15-second recording over the
 54 test recordings, for the decoding alone, once the program has warmed up. express8js always uses 1 thread.
 
-With `--extra-deep`, which finds more messages (in express8rust 458 instead of 417 at depth 2, and 464 instead of 429 at depth 3):
+With `--extra-deep`, which finds more messages (in express8rust 458 instead of 417 at depth 2, and 464 instead of 429 at depth 3; express8c 1.3 finds 478 and 493):
 
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 73 ms | 143 ms | 44 ms | 83 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 87 ms | 141 ms | 51 ms | 80 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 602 ms | 1152 ms | – | – |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 185 ms | 319 ms | 110 ms | 179 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 312 ms | 529 ms | 172 ms | 290 ms |
