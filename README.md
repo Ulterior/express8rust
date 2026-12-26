@@ -13,7 +13,7 @@ weaker, and many more next to strong ones. In the 54 test recordings it finds 44
 
 | Project | Depth 1 ST | Depth 2 ST | Depth 3 ST | Depth 1 MT4 | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 17 ms | 33 ms | 69 ms | 10 ms | 20 ms | 39 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 14 ms | 28 ms | 62 ms | 8 ms | 18 ms | 37 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 115 ms | 232 ms | 458 ms | – | – | – |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 46 ms | 90 ms | 155 ms | 26 ms | 53 ms | 89 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 69 ms | 130 ms | 215 ms | 38 ms | 72 ms | 117 ms |
@@ -26,7 +26,7 @@ With `--extra-deep`, which finds more messages (444 instead of 403 at depth 2, a
 
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 77 ms | 143 ms | 46 ms | 86 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 69 ms | 130 ms | 41 ms | 75 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 575 ms | 1094 ms | – | – |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 178 ms | 307 ms | 106 ms | 172 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 301 ms | 507 ms | 167 ms | 282 ms |
