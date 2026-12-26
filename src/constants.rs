@@ -115,8 +115,7 @@ pub const SYNC_LAG_MAX: i32 = 62;
 pub const SYNC_LAG_NEAR: i32 = 10;
 pub const SYNC_LAG_START: i32 = 12;                     // lag 0 is a start 0.5 s into the slot
 pub const SYNC_PERCENTILE: f32 = 0.40;                  // the bin that stands for no signal
-pub const MAX_PRE_CANDIDATES: usize = 1000;             // candidates before duplicates are removed
-pub const MAX_CANDIDATES: usize = 600;                  //   ... and after
+pub const MAX_CANDIDATES: usize = 600;                  // candidates of a pass, without duplicates
 pub const DUP_FREQ: f32 = 4.0;                          // two candidates nearer than this in Hz ...
 pub const DUP_TIME: f32 = 0.04;                         //   ... and s are one
 

@@ -145,15 +145,16 @@ impl Search {
             m.far /= far_noise;
         }
 
-        // strongest bins first: the best lag near the nominal time, and the best anywhere if that is another one
+        // strongest bins first: the best lag near the nominal time, and the best anywhere if that is another one. All bins
+        // count: a strong signal that starts at another time can have one of the lowest values near the nominal one.
         let mut found = Vec::new();
         let mut add = |bin: usize, lag: i32, sync: f32| {
-            if sync >= threshold && found.len() < MAX_PRE_CANDIDATES {
+            if sync >= threshold {
                 let time = (lag as f32 - 0.5)*(SPEC_STEP as f32/SAMPLE_RATE as f32);
                 found.push(Candidate { freq: bin as f32*SPEC_DF, time, sync });
             }
         };
-        for i in order.iter().rev().take(MAX_PRE_CANDIDATES) {
+        for i in order.iter().rev() {
             let m = self.matches[*i];
             add(self.low + i, m.near_lag, m.near);
             if m.far_lag != m.near_lag { add(self.low + i, m.far_lag, m.far); }

@@ -4,36 +4,55 @@ express8rust decodes 15-second FT8 recordings, makes FT8 signals and draws spect
 It is all Rust, with no `unsafe` code and no C libraries to install.
 
 **New in 1.1: [`--extra-deep`](#--extra-deep)** (`extra_deep` in the library) decodes signals that are about 1 dB
-weaker, and many more next to strong ones. In the 54 test recordings it finds 444 messages instead of 403.
+weaker, and many more next to strong ones. In the 54 test recordings it finds 458 messages instead of 417.
 [Known callsigns](#known-callsigns-apriori) now help with many more signals, too.
 
-![Spectrogram of a recording with 22 decoded messages](https://raw.githubusercontent.com/Ulterior/express8rust/main/docs/spectrogram.png)
+### Why strong signals were missed
+
+It was a real bug, and WSJT-X's own code has it too. The search scores each frequency for signals starting near the normal
+time, then checks only the best 1,000. The normal band has 1,217. A strong signal starting more than 0.4 s off scores very
+badly there, so it could be among the 217 never checked. Since version 1.1.1 all of them are checked:
+
+| Messages in the 54 test recordings | Before | Now |
+|---|---|---|
+| Depth 1 | 343 | 353 |
+| Depth 2 | 403 | 417 |
+| Depth 3 | 415 | 429 |
+| Depth 2, `--extra-deep` | 444 | 458 |
+| Depth 3, `--extra-deep` | 448 | 464 |
+
+Every message found before is still found.
+[More about it](https://github.com/Ulterior/express8c/blob/main/OPTIMIZATIONS.md#strong-signals-that-were-missed)
+
+### Example and speed
+
+![Spectrogram of a recording with 23 decoded messages](https://raw.githubusercontent.com/Ulterior/express8rust/main/docs/spectrogram.png)
 
 **Decoding speed comparison** on 2 cores of an Intel Xeon server (virtual machine, 8 GB of memory, Linux x64):
 
 | Project | Depth 1 ST | Depth 2 ST | Depth 3 ST | Depth 1 MT4 | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 14 ms | 28 ms | 62 ms | 8 ms | 18 ms | 37 ms |
-| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 115 ms | 232 ms | 458 ms | – | – | – |
-| [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 46 ms | 90 ms | 155 ms | 26 ms | 53 ms | 89 ms |
-| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 69 ms | 130 ms | 215 ms | 38 ms | 72 ms | 117 ms |
-| [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 17 ms | 37 ms | 74 ms | 10 ms | 23 ms | 45 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 15 ms | 30 ms | 66 ms | 9 ms | 19 ms | 39 ms |
+| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 117 ms | 240 ms | 481 ms | – | – | – |
+| [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 48 ms | 94 ms | 162 ms | 27 ms | 54 ms | 92 ms |
+| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 71 ms | 132 ms | 221 ms | 38 ms | 74 ms | 123 ms |
+| [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 18 ms | 39 ms | 78 ms | 11 ms | 24 ms | 45 ms |
 
 ST is 1 thread and MT4 is 4 threads, which share the 2 cores here. The times are averages per 15-second recording over the
 54 test recordings, for the decoding alone, once the program has warmed up. express8js always uses 1 thread.
 
-With `--extra-deep`, which finds more messages (444 instead of 403 at depth 2, and 448 instead of 415 at depth 3):
+With `--extra-deep`, which finds more messages (in express8rust 458 instead of 417 at depth 2, and 464 instead of 429 at depth 3):
 
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 69 ms | 130 ms | 41 ms | 75 ms |
-| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 575 ms | 1094 ms | – | – |
-| [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 178 ms | 307 ms | 106 ms | 172 ms |
-| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 301 ms | 507 ms | 167 ms | 282 ms |
-| [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 89 ms | 170 ms | 53 ms | 98 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 73 ms | 143 ms | 44 ms | 83 ms |
+| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 602 ms | 1152 ms | – | – |
+| [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 185 ms | 319 ms | 110 ms | 179 ms |
+| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 312 ms | 529 ms | 172 ms | 290 ms |
+| [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 91 ms | 176 ms | 53 ms | 99 ms |
 
 It is a translation of [express8c](https://github.com/Ulterior/express8c), the C version. On the 54 test
-recordings, both print exactly the same results at every depth. There are also versions in
+recordings, both find exactly the same messages at every depth. There are also versions in
 [C#](https://github.com/Ulterior/express8net), [Java](https://github.com/Ulterior/express8java) and
 [JavaScript](https://github.com/Ulterior/express8js).
 
@@ -208,11 +227,11 @@ One line per message goes to standard output, after a header line. The columns a
 
 | Depth | How it works | Decodes in the 54 test recordings | 1 thread | 4 threads |
 |---|---|---|---|---|
-| 1, `Fast` | One stage, basic error correction | 343 | 17 ms | 10 ms |
-| 2, `Normal` | Three stages, stronger error correction | 403 | 37 ms | 23 ms |
-| 3, `Deep` | As 2, but also tries weaker candidates and harder error correction | 415 | 74 ms | 45 ms |
-| 2 `--extra-deep` | As 2, and follows the phase of the signals, see [below](#--extra-deep) | 444 | 89 ms | 53 ms |
-| 3 `--extra-deep` | As 3, follows the phase too, and searches one more round | 448 | 170 ms | 98 ms |
+| 1, `Fast` | One stage, basic error correction | 353 | 18 ms | 11 ms |
+| 2, `Normal` | Three stages, stronger error correction | 417 | 39 ms | 24 ms |
+| 3, `Deep` | As 2, but also tries weaker candidates and harder error correction | 429 | 78 ms | 45 ms |
+| 2 `--extra-deep` | As 2, and follows the phase of the signals, see [below](#--extra-deep) | 458 | 91 ms | 53 ms |
+| 3 `--extra-deep` | As 3, follows the phase too, and searches one more round | 464 | 176 ms | 99 ms |
 
 The times are averages per recording for the decoding alone, measured like those at the top.
 
@@ -235,7 +254,8 @@ Synthetic signals at depth 2, each decoded with and without the option:
 | Next to a strong signal | 65.2% | 79.2% | – |
 | Busy band | 69.1% | 75.3% | – |
 
-- In the 54 test recordings it finds 41 more messages at depth 2 and 33 more at depth 3, and loses none.
+- In the 54 test recordings it finds 42 more messages at depth 2 and loses 1. At depth 3 it finds 35 more and loses
+  none.
 - It works at depth 2 and 3. If you give no depth, the program uses depth 2.
 - It can lose a signal that the normal decoder finds, but that is rare: of 37,244 synthetic signals it gained 4,085 and
   lost 36.
@@ -333,7 +353,8 @@ The code also has vector instructions for ARM, but it has not been tried there.
 cargo test --release
 ```
 
-The 54 recordings are decoded at each depth, with and without `--extra-deep` and `--refine-fix`, and compared with the output of express8c.
+The 54 recordings are decoded at each depth, with and without `--extra-deep` and `--refine-fix`, and compared with the output of express8c 1.2.1.
+The messages, SNR, times and frequencies are the same. One of the sync strengths differs in the last digit.
 Other tests cover every form of message, the programs and their exit codes. Tested on Linux x64, with and without AVX2.
 
 ## License and credits
