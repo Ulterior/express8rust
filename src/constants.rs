@@ -93,6 +93,7 @@ pub const MIDDLE_SAMPLES: usize = 47*3456;
 pub const EARLY_MAX_DT: f32 = 0.396;                    // s: later signals are not complete at the middle stage
 pub const PASSES_FAST: usize = 2;                       // passes per stage at depth 1 ...
 pub const PASSES_FULL: usize = 3;                       //   ... and at depths 2 and 3
+pub const TRIED_TRACKER: i32 = 8;                       // added to the depth for failed candidates that were tried with the tracker
 pub const MAX_PASSES: usize = 10;                       // searches per recording
 
 // band searched, Hz
@@ -130,6 +131,12 @@ pub const SYNC_REJECT: usize = 6;                       // with at most this man
 pub const SYNC_WEAK: usize = 10;                        // with at most this many it needs SNR_MIN
 pub const LLR_SETS: usize = 4;                          // sets of soft bits: 1, 2, 3 symbols, ratios
 pub const LLR_SCALE: f32 = 2.83;
+// Second try of a signal that did not decode, a little beside the best time and frequency of its sync symbols: steps (time,
+// frequency) of 5 ms and of SECOND_TRY_HZ. The first SECOND_TRIES at depth 2, all at depth 3.
+pub const SYNC_SECOND_TRY: usize = 10;                  // least number of good sync symbols
+pub const SECOND_TRIES: usize = 4;
+pub const SECOND_TRY_HZ: f32 = 0.25;
+pub const SECOND_TRY_STEPS: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-2, 0), (2, 0), (0, -2), (0, 2)];
 pub const LLR_LIMIT: f32 = 3.0e38;                      // anything larger is no number
 pub const MAX_HARD_ERRORS: i32 = 36;
 pub const SNR_MIN: f32 = -24.0;                         // dB
@@ -189,6 +196,8 @@ pub const TRACK_FEEDBACK: f32 = 0.8;                    //   ... and the share o
 pub const TRACK_FEEDBACK_MAX: f32 = 8.0;
 pub const TRACK_KNOWN: f32 = 20.0;                      // log-likelihood ratio of a bit that is known a priori
 pub const TRACK_OSD_TRIES: usize = 2;
+pub const TRACK_TRIES: usize = 3;                       // second tries, as above: at depth 2; all of these at depth 3
+pub const TRACK_TRY_STEPS: [(i32, i32); 10] = [(-1, 0), (1, 0), (-2, 0), (2, 0), (-3, 0), (3, 0), (0, -1), (0, 1), (0, -2), (0, 2)];
 pub const TRACK_UNLIKELY: f32 = 5.0;                    // models this much (e^5) less likely than the best are left out
 pub const TRACK_SNR_MIN: f32 = 0.5;                     // signal to noise in a tone is taken as at least this ...
 pub const TRACK_SNR_MAX: f32 = 40.0;                    //   ... and at most this

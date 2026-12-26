@@ -21,7 +21,7 @@ pub enum Depth {
     /// Three stages, stronger error correction.
     #[default]
     Normal = DEPTH_NORMAL as isize,
-    /// Also weaker candidates, and harder error correction.
+    /// All of that, then weaker candidates and harder error correction on what is left.
     Deep = DEPTH_DEEP as isize,
 }
 
@@ -61,8 +61,7 @@ pub struct DecodeOptions {
     pub qso_frequency: i32,
     /// Decode weaker signals. This takes longer. Not at depth Fast.
     pub extra_deep: bool,
-    /// Repeat the last stages with a corrected time refinement, which only adds messages. Not at depth Fast. Part of extra_deep
-    /// at depth Deep.
+    /// At depth Normal, one more stage with a corrected time refinement, which only adds messages.
     pub refine_fix: bool,
     /// Use what is known about the contact to decode weaker signals.
     pub apriori: bool,
@@ -142,12 +141,11 @@ impl Sample for f32 {
 /// Decodes FT8 recordings of 15 s. Keep a decoder from slot to slot: it remembers callsigns. For several recordings at once
 /// use several decoders.
 ///
-/// At depth Normal and Deep there are three stages, like in WSJT-X while the audio is coming in: decode; subtract those
-/// signals from fresh audio; decode what is left. Each decoding stage makes up to 3 passes of search, decode every candidate,
-/// subtract the signals found. With `refine_fix` the last two stages are repeated. The second round starts again from the
-/// decodes of the first stage, subtracts them with the corrected time refinement, and reports only messages that the first
-/// round did not. The first round is not affected by it, so nothing it decodes can be lost. With `extra_deep` the first round
-/// has the corrected refinement and the second round, at depth Deep, the other one.
+/// Depth Normal has three stages, like WSJT-X while the audio is coming in: decode; subtract those signals from fresh audio;
+/// decode what is left. Each decoding stage makes up to 3 passes of search, decode every candidate, subtract the signals found.
+/// For everything beyond depth Normal one more stage follows: all signals found so far are taken out of fresh audio, with the
+/// corrected time refinement, and depth Deep or the channel tracker (`extra_deep`) looks at what is left. It only adds messages,
+/// so nothing that depth Normal decodes can be lost.
 ///
 /// All candidates of a pass see the same audio, so they are decoded in parallel. Their results are then used in the order of
 /// the candidates, so the messages do not depend on the number of threads.
@@ -166,7 +164,7 @@ pub struct Decoder {
     /// What was found so far, and as it is reported.
     signals: Vec<Signal>,
     messages: Vec<Message>,
-    /// Which of them this round knows.
+    /// Which of them this stage knows.
     mine: HashSet<usize>,
     sync: Option<SyncCurve>,
 }
@@ -258,44 +256,46 @@ impl Decoder {
         if options.depth == Depth::Fast {
             self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, false);
         } else {
-            let (extra_deep, deep) = (settings.extra_deep, options.depth == Depth::Deep);
-            self.passes(&settings, PASSES_FULL, if extra_deep { SYNCMIN_TRACK } else { SYNCMIN_EARLY }, &[], 0, false);
-            let early = self.signals.len();
-            self.last_stages(&settings, early, &apriori, false);
-            // The second round would do nothing new if no signal of the first stage is refined.
-            let refined = extra_deep || deep || self.signals[..early].iter().any(|signal| !is_early(signal));
-            if (options.refine_fix || extra_deep && deep) && refined { self.last_stages(&settings, early, &apriori, true); }
+            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, false);
+            self.full_stage(&settings, &apriori);
+            if settings.extra_deep || options.depth == Depth::Deep || options.refine_fix { self.one_more_stage(&settings, &apriori); }
         }
         std::mem::take(&mut self.messages)
     }
 
-    /// The middle and the full stage. early: how many signals the first stage found.
-    fn last_stages(&mut self, settings: &Settings, early: usize, apriori: &[Apriori], second_round: bool) {
-        let (extra_deep, deep) = (settings.extra_deep, settings.depth == DEPTH_DEEP);
-        let (refine, fix) = (extra_deep || deep, extra_deep != second_round);
-        if refine || !second_round {                          // else this stage refines nothing, so it is the same in both rounds
-            self.middle.copy_from_slice(&self.received);
-            for signal in self.signals[..early].iter().filter(|signal| is_early(signal)) {
-                self.subtractor.remove(&self.workers, &mut self.middle, signal, refine, fix);
-            }
+    /// The middle and the full stage of depth 2, after the first one.
+    fn full_stage(&mut self, settings: &Settings, apriori: &[Apriori]) {
+        self.middle.copy_from_slice(&self.received);
+        for signal in self.signals.iter().filter(|signal| is_early(signal)) {
+            self.subtractor.remove(&self.workers, &mut self.middle, signal, false, false);
         }
         // continue from there, with the end as received
         let (start, end) = self.audio.split_at_mut(LEAD_IN + MIDDLE_SAMPLES);
         start.copy_from_slice(&self.middle[..LEAD_IN + MIDDLE_SAMPLES]);
         end.copy_from_slice(&self.received[LEAD_IN + MIDDLE_SAMPLES..]);
-        for signal in self.signals[..early].iter().filter(|signal| !is_early(signal)) {
-            self.subtractor.remove(&self.workers, &mut self.audio, signal, true, fix);
+        for signal in self.signals.iter().filter(|signal| !is_early(signal)) {
+            self.subtractor.remove(&self.workers, &mut self.audio, signal, true, false);
         }
-        let threshold = if extra_deep { SYNCMIN_TRACK } else if deep { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
-        self.passes(settings, PASSES_FULL, threshold, apriori, early, second_round);
+        self.passes(settings, PASSES_FULL, SYNCMIN_NORMAL, apriori, self.signals.len(), false);
+    }
+
+    /// What goes beyond depth 2, on what is left of the recording.
+    fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori]) {
+        self.audio.copy_from_slice(&self.received);
+        for signal in &self.signals { self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true); }
+        let threshold = if settings.extra_deep { SYNCMIN_TRACK } else if settings.depth == DEPTH_DEEP { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
+        self.passes(settings, PASSES_FULL, threshold, apriori, 0, true);
     }
 
     /// Decodes and subtracts the signals in the audio.
     ///
     /// * count: most passes to make
     /// * threshold: least strength of a candidate
-    /// * known: how many of the signals were already known at the start of this round
-    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, second_round: bool) {
+    /// * known: how many of the signals were already known at the start
+    /// * is_beyond: is this the stage that goes beyond depth 2?
+    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, is_beyond: bool) {
+        let track = is_beyond && settings.extra_deep;
+        let full = if is_beyond { settings.depth } else { settings.depth.min(DEPTH_NORMAL) };
         self.mine = (0..known).collect();
         let mut found_before = 0;
         for pass in 1..=count {
@@ -303,17 +303,18 @@ impl Decoder {
                 if self.mine.len() == found_before { break; } // nothing new was subtracted
                 found_before = self.mine.len();
             }
-            let depth = if pass == 1 && settings.depth == DEPTH_DEEP { DEPTH_NORMAL } else { settings.depth };
+            let depth = if pass == 1 && track { DEPTH_NORMAL } else { full };
+            let method = if track { TRIED_TRACKER + depth } else { depth };
             let audio = &self.audio[LEAD_IN..];
             let candidates = self.search.run(&self.workers, audio, &mut self.band, settings.range, threshold, settings.qso_freq);
             let Some(mut candidates) = candidates else { return };
             if self.sync.is_none() { self.sync = Some(self.search.curve(threshold)); }
 
-            candidates.retain(|candidate| !self.band.would_fail(candidate, depth, !apriori.is_empty()));
+            candidates.retain(|candidate| !self.band.would_fail(candidate, method, !apriori.is_empty()));
             let context = Context {
                 band: &self.band,
                 depth,
-                extra_deep: settings.extra_deep,
+                extra_deep: track,
                 calls: &self.callsigns,
                 apriori,
                 qso_freq: settings.qso_freq,
@@ -327,22 +328,22 @@ impl Decoder {
                 match result {
                     Ok(signal) => {
                         self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false);
-                        self.add(signal, settings, second_round);
+                        self.add(signal, settings, is_beyond);
                     }
                     Err(Failure::TryAgain) => {}
-                    Err(failure) => self.band.record_failure(candidate, depth, failure),
+                    Err(failure) => self.band.record_failure(candidate, method, failure),
                 }
             }
         }
     }
 
     /// Keeps a decoded signal if its message is new.
-    fn add(&mut self, signal: Signal, settings: &Settings, second_round: bool) {
+    fn add(&mut self, signal: Signal, settings: &Settings, is_beyond: bool) {
         let read = message::unpack(signal.message, &self.callsigns, &settings.my_call, &settings.his_call);
         let (text, heard) = read.unwrap_or_default();
         for call in heard { self.callsigns.add(&call); }
         let mut known = self.messages.iter().position(|message| message.text == text);
-        if known.is_none() && second_round {                  // a <...> may read differently, so compare the message bits too
+        if known.is_none() && is_beyond {                     // a <...> may read differently, so compare the message bits too
             known = self.signals.iter().position(|other| other.message == signal.message);
         }
         if known.is_none() && self.messages.len() >= MAX_DECODES { return; }

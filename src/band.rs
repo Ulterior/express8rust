@@ -25,7 +25,7 @@ struct Attempt {
     candidate: Candidate,
     pass: usize,
     failure: Failure,
-    depth: i32,
+    method: i32,
 }
 
 pub struct Band {
@@ -114,20 +114,21 @@ impl Band {
 
     /// Has the candidate failed before, and has its band not changed since? apriori: known bits will be tried, which may
     /// succeed where nothing else did.
-    pub fn would_fail(&self, candidate: &Candidate, depth: i32, apriori: bool) -> bool {
+    pub fn would_fail(&self, candidate: &Candidate, method: i32, apriori: bool) -> bool {
         // the demodulator reads 1.5 tones below to 8.5 above, after moving the frequency by up to 2.5 Hz
         let from = ((candidate.freq - FREQ_SEARCH - BAND_BELOW*BAUD) as i32 - 1).max(0) as usize;
         let to = ((candidate.freq + FREQ_SEARCH + BAND_ABOVE*BAUD) as usize + 2).min(BAND_BLOCKS);
         self.attempts[bin_of(candidate.freq)].iter().rev().any(|a| {
             if a.candidate.freq != candidate.freq || a.candidate.time != candidate.time { return false; }
-            if a.failure != Failure::Sync && (apriori || a.depth != depth) { return false; }
+            if a.failure != Failure::Sync && (apriori || a.method != method) { return false; }
             // amplitudes add up at worst
             let moved: f64 = self.changes[a.pass + 1..].iter().map(|change| (change[to] - change[from]).sqrt()).sum();
             moved*moved <= REUSE_CHANGE*(self.energy[to] - self.energy[from])
         })
     }
 
-    pub fn record_failure(&mut self, candidate: Candidate, depth: i32, failure: Failure) {
-        self.attempts[bin_of(candidate.freq)].push(Attempt { candidate, pass: self.changes.len() - 1, failure, depth });
+    /// Remembers that a candidate failed in this pass. method: what it was tried with, any number
+    pub fn record_failure(&mut self, candidate: Candidate, method: i32, failure: Failure) {
+        self.attempts[bin_of(candidate.freq)].push(Attempt { candidate, pass: self.changes.len() - 1, failure, method });
     }
 }
