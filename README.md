@@ -46,14 +46,14 @@ ST is 1 thread and MT4 is 4 threads, which share the 2 cores here. The times are
 
 All find the same messages: 430 at depth 2 and 447 at depth 3.
 
-With `--extra-deep` express8java and express8rust find 481 at depth 2 and 494 at depth 3, the others 490 and 501:
+With `--extra-deep` express8rust finds 481 at depth 2 and 494 at depth 3, the others 490 and 501:
 
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
 | [express8c](https://github.com/Ulterior/express8c) (C) | 144 ms | 229 ms | 85 ms | 130 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 1200 ms | 1970 ms | – | – |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 313 ms | 458 ms | 176 ms | 253 ms |
-| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 377 ms | 559 ms | 210 ms | 303 ms |
+| [express8java](https://github.com/Ulterior/express8java) (Java 21) | 577 ms | 914 ms | 319 ms | 476 ms |
 | [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 114 ms | 181 ms | 64 ms | 101 ms |
 
 It is a translation of [express8c](https://github.com/Ulterior/express8c), the C version. On the 54 test
