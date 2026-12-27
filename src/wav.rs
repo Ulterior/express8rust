@@ -84,22 +84,7 @@ impl Wav {
     /// If there are more samples than fit into a WAV file, which are 4 GB.
     pub fn create(sample_rate: u32, channels: &[impl AsRef<[f32]>]) -> Vec<u8> {
         let count = channels.iter().map(|channel| channel.as_ref().len()).max().unwrap_or(0);
-        let frame = channels.len()*SAMPLE_BYTES as usize;
-        let size = u32::try_from(count*frame).ok().filter(|size| *size <= u32::MAX - WAV_HEADER_LEN).expect("too long for a WAV file");
-        let mut file = Vec::with_capacity(WAV_HEADER_LEN as usize + size as usize);
-        file.extend(WAV_RIFF);
-        file.extend((WAV_HEADER_LEN - WAV_CHUNK_LEN as u32 + size).to_le_bytes());
-        file.extend(WAV_WAVE);
-        file.extend(WAV_FMT);
-        file.extend(WAV_FMT_LEN.to_le_bytes());
-        file.extend(WAV_PCM.to_le_bytes());
-        file.extend((channels.len() as u16).to_le_bytes());
-        file.extend(sample_rate.to_le_bytes());
-        file.extend((sample_rate*frame as u32).to_le_bytes());
-        file.extend((frame as u16).to_le_bytes());
-        file.extend(SAMPLE_BITS.to_le_bytes());
-        file.extend(WAV_DATA);
-        file.extend(size.to_le_bytes());
+        let mut file = start(sample_rate, channels.len(), count);
         for i in 0..count {
             for channel in channels {
                 let sample = channel.as_ref().get(i).copied().unwrap_or(0.0);
@@ -108,4 +93,36 @@ impl Wav {
         }
         file
     }
+
+    /// Makes the bytes of the file.
+    ///
+    /// # Panics
+    ///
+    /// If there are more samples than fit into a WAV file, which are 4 GB.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut file = start(self.sample_rate, WAV_MONO as usize, self.samples.len());
+        for sample in &self.samples { file.extend(sample.to_le_bytes()); }
+        file
+    }
+}
+
+/// A file with its header, and room for the samples.
+fn start(sample_rate: u32, channels: usize, count: usize) -> Vec<u8> {
+    let frame = channels*SAMPLE_BYTES as usize;
+    let size = u32::try_from(count*frame).ok().filter(|size| *size <= u32::MAX - WAV_HEADER_LEN).expect("too long for a WAV file");
+    let mut file = Vec::with_capacity(WAV_HEADER_LEN as usize + size as usize);
+    file.extend(WAV_RIFF);
+    file.extend((WAV_HEADER_LEN - WAV_CHUNK_LEN as u32 + size).to_le_bytes());
+    file.extend(WAV_WAVE);
+    file.extend(WAV_FMT);
+    file.extend(WAV_FMT_LEN.to_le_bytes());
+    file.extend(WAV_PCM.to_le_bytes());
+    file.extend((channels as u16).to_le_bytes());
+    file.extend(sample_rate.to_le_bytes());
+    file.extend((sample_rate*frame as u32).to_le_bytes());
+    file.extend((frame as u16).to_le_bytes());
+    file.extend(SAMPLE_BITS.to_le_bytes());
+    file.extend(WAV_DATA);
+    file.extend(size.to_le_bytes());
+    file
 }

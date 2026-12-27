@@ -8,6 +8,9 @@
 //! The filter passes a few Hz, so its output is computed at every 16th sample, with straight lines between. With
 //! cos^2(pi j/N) = 1/2 + 1/2 cos(2 pi j/N) it is a combination of three window sums (of y, y cos and y sin, y = x c*), and
 //! each comes from sums over blocks of 16 samples as the difference of two running totals.
+//!
+//! The last stage of extra_deep uses a longer window. It follows a changing amplitude less well, but leaves alone what a second
+//! station only a few Hz away adds to it.
 
 use std::f64::consts::PI;
 use std::sync::LazyLock;
@@ -25,20 +28,26 @@ use crate::workers::Workers;
 const SYMBOL_BLOCKS: usize = SYMBOL_SAMPLES/SUB_BLOCK;
 const PHASE_BLOCKS: usize = SYMBOL_SAMPLES/PHASE_BLOCK;
 const RAMP: usize = SYMBOL_SAMPLES/RAMP_FRACTION;
-const HALF: usize = FILTER_BLOCKS/2;
-const RING: usize = FILTER_BLOCKS + 1;
 
 /// Real and imaginary sums over a block: of y, y cos and y sin.
 type Sums = [f32; 6];
 
 // ---- tables --------------------------------------------------------------------------------
 
-struct Filter {
+/// The phase of the signal.
+struct Phases {
     /// Phase from the pulses of the next (0), this (1) and the previous symbol (2), integrated from the start of the symbol:
     /// at the start of each phase block, and from there on.
     phase_at: [[f64; PHASE_BLOCKS + 1]; PULSE_SYMBOLS],
     phase_in: [Vec<f32>; PULSE_SYMBOLS],
     ramp: Vec<f32>,
+}
+
+/// A low-pass filter.
+struct Filter {
+    length: usize,
+    blocks: usize,
+    /// The turn over the window in each sample of a block, and at each block.
     block_cos: [f32x8; 2],
     block_sin: [f32x8; 2],
     turn_cos: Vec<f64>,
@@ -48,7 +57,7 @@ struct Filter {
     stop_gain: Vec<f64>,
 }
 
-static FILTER: LazyLock<Filter> = LazyLock::new(|| {
+static PHASES: LazyLock<Phases> = LazyLock::new(|| {
     let mut phase_at = [[0.0; PHASE_BLOCKS + 1]; PULSE_SYMBOLS];
     let phase_in = std::array::from_fn(|part| {
         let (mut sum, mut at_block, mut phase_in) = (0.0, 0.0, Vec::with_capacity(SYMBOL_SAMPLES));
@@ -64,26 +73,34 @@ static FILTER: LazyLock<Filter> = LazyLock::new(|| {
         phase_at[part][PHASE_BLOCKS] = sum;
         phase_in
     });
-    let in_block = |part: fn(f64) -> f64| {
-        std::array::from_fn(|h| f32x8::from_array(std::array::from_fn(|i| part(TWO_PI*(h*LANES + i) as f64/FILTER_LEN as f64) as f32)))
-    };
-    let turn = |part: fn(f64) -> f64| (0..FILTER_BLOCKS).map(|i| part(TWO_PI*i as f64/FILTER_BLOCKS as f64)).collect();
-    let gain = |from: i32| {
-        let over: f64 = (from..=(FILTER_LEN/2) as i32).map(|j| (PI*j as f64/FILTER_LEN as f64).cos().powi(2)).sum();
-        1.0/(1.0 - over/(FILTER_LEN/2) as f64)
-    };
-    Filter {
-        phase_at,
-        phase_in,
-        ramp: (0..RAMP).map(|i| ((1.0 - (TWO_PI*i as f64/(2*RAMP) as f64).cos())/2.0) as f32).collect(),
-        block_cos: in_block(f64::cos),
-        block_sin: in_block(f64::sin),
-        turn_cos: turn(f64::cos),
-        turn_sin: turn(f64::sin),
-        start_gain: (0..=HALF).map(|q| gain((q*SUB_BLOCK) as i32)).collect(),
-        stop_gain: (0..=HALF).map(|q| gain((q*SUB_BLOCK) as i32 - 1)).collect(),
-    }
+    Phases { phase_at, phase_in, ramp: (0..RAMP).map(|i| ((1.0 - (TWO_PI*i as f64/(2*RAMP) as f64).cos())/2.0) as f32).collect() }
 });
+static NORMAL: LazyLock<Filter> = LazyLock::new(|| Filter::new(FILTER_LEN));
+static LONG: LazyLock<Filter> = LazyLock::new(|| Filter::new(FILTER_LEN_LONG));
+
+impl Filter {
+    fn new(length: usize) -> Self {
+        let (blocks, half) = (length/SUB_BLOCK, length/SUB_BLOCK/2);
+        let in_block = |part: fn(f64) -> f64| {
+            std::array::from_fn(|h| f32x8::from_array(std::array::from_fn(|i| part(TWO_PI*(h*LANES + i) as f64/length as f64) as f32)))
+        };
+        let turn = |part: fn(f64) -> f64| (0..blocks).map(|i| part(TWO_PI*i as f64/blocks as f64)).collect();
+        let gain = |from: i32| {
+            let over: f64 = (from..=(length/2) as i32).map(|j| (PI*j as f64/length as f64).cos().powi(2)).sum();
+            1.0/(1.0 - over/(length/2) as f64)
+        };
+        Self {
+            length,
+            blocks,
+            block_cos: in_block(f64::cos),
+            block_sin: in_block(f64::sin),
+            turn_cos: turn(f64::cos),
+            turn_sin: turn(f64::sin),
+            start_gain: (0..=half).map(|q| gain((q*SUB_BLOCK) as i32)).collect(),
+            stop_gain: (0..=half).map(|q| gain((q*SUB_BLOCK) as i32 - 1)).collect(),
+        }
+    }
+}
 
 // ---- working memory ------------------------------------------------------------------------
 
@@ -98,7 +115,7 @@ struct Estimate {
 impl Estimate {
     fn new() -> Self {
         let edges = || vec![0.0; SUB_BLOCKS + 1];
-        Self { sums: vec![[0.0; 6]; SUB_BLOCKS], re: edges(), im: edges(), ring: vec![[0.0; 6]; RING] }
+        Self { sums: vec![[0.0; 6]; SUB_BLOCKS], re: edges(), im: edges(), ring: vec![[0.0; 6]; FILTER_LEN_LONG/SUB_BLOCK + 1] }
     }
 }
 
@@ -125,7 +142,7 @@ fn neighbours(tones: &[u8; SYMBOLS], s: usize) -> [f64; PULSE_SYMBOLS] {
 
 /// Phase from the pulses at the start of a phase block.
 fn pulses(tones: [f64; PULSE_SYMBOLS], block: usize) -> f64 {
-    let at = &FILTER.phase_at;
+    let at = &PHASES.phase_at;
     tones[0]*at[2][block] + tones[1]*at[1][block] + tones[2]*at[0][block]
 }
 
@@ -146,8 +163,11 @@ impl Subtractor {
     }
 
     /// Removes a signal. The recording starts at audio[LEAD_IN]. If refine, first finds the start time that leaves the least
-    /// power; for fix see power_left.
-    pub fn remove(&mut self, workers: &Workers, audio: &mut [f32], signal: &Signal, refine: bool, fix: bool) {
+    /// power; for fix see power_left. known: the start time if it is known already, as this function returned it. is_long: use the
+    /// longer filter. Returns the first sample of the signal in the recording if a start time was found.
+    pub fn remove(&mut self, workers: &Workers, audio: &mut [f32], signal: &Signal, refine: bool, fix: bool, known: Option<i32>, is_long: bool)
+        -> Option<i32> {
+        let filter: &Filter = if is_long { &LONG } else { &NORMAL };
         const TASK: usize = SYMBOL_TASK*SYMBOL_SAMPLES;
         let speed = TWO_PI*signal.freq as f64/SAMPLE_RATE as f64;
         let mut phase = 0.0;
@@ -165,8 +185,8 @@ impl Subtractor {
         });
         let (re, im) = (&self.re, &self.im);
 
-        let mut start = start_of(signal, 0);
-        if refine {
+        let mut start = known.unwrap_or_else(|| start_of(signal, 0));
+        if refine && known.is_none() {
             if self.trials.is_empty() { self.trials.extend((0..TRIALS).map(|_| Trial::new())); }
             let recording: &[f32] = audio;
             let power = workers.run(self.trials.iter_mut().enumerate().collect(), |(t, trial): (usize, &mut Trial), _| {
@@ -175,18 +195,19 @@ impl Subtractor {
             // the lowest point of a parabola through the three
             let (slope, bend) = ((power[2] - power[0])/2.0, (power[2] + power[0] - 2.0*power[1])/2.0);
             let shift = -slope/(2.0*bend);
-            if shift.is_nan() || shift.abs() > 1.0 { return; }
+            if shift.is_nan() || shift.abs() > 1.0 { return None; }
             start = start_of(signal, round(TRIAL_STEP as f32*shift));
         }
         let x = &audio[at_signal(start)];
         workers.run(self.estimate.sums.chunks_mut(SYMBOL_TASK*SYMBOL_BLOCKS).enumerate().collect(), |(t, sums), _| {
-            sum_blocks(&x[t*TASK..], &re[t*TASK..], &im[t*TASK..], sums);
+            sum_blocks(filter, &x[t*TASK..], &re[t*TASK..], &im[t*TASK..], sums);
         });
-        self.estimate.amplitude();
+        self.estimate.amplitude(filter);
         let estimate = &self.estimate;
         workers.run(audio[at_signal(start)].chunks_mut(TASK).enumerate().collect(), |(t, x), _| {
             estimate.remove(x, t*TASK, start, re, im);
         });
+        Some(start)
     }
 }
 
@@ -207,9 +228,9 @@ fn sin_cos(x: f32x8) -> (f32x8, f32x8) {
 
 /// The phasor of symbol s, whose phase at the start is phase.
 fn make_phasor(re: &mut [f32], im: &mut [f32], s: usize, phase: f64, speed: f64, tones: [f64; PULSE_SYMBOLS]) {
-    let filter = &*FILTER;
+    let table = &*PHASES;
     let count = f32x8::from_array(std::array::from_fn(|i| i as f32));
-    let ([after, now, before], [vl, vt, vr]) = (&filter.phase_in, tones.map(|tone| all(tone as f32)));
+    let ([after, now, before], [vl, vt, vr]) = (&table.phase_in, tones.map(|tone| all(tone as f32)));
     for b in 0..PHASE_BLOCKS {
         // the phase at the start of the block in double precision, then small steps in single precision
         let p = phase + speed*(b*PHASE_BLOCK) as f64 + pulses(tones, b);
@@ -222,7 +243,7 @@ fn make_phasor(re: &mut [f32], im: &mut [f32], s: usize, phase: f64, speed: f64,
             store(sin, im, u);
         }
     }
-    let scale = |part: &mut [f32], gain: &dyn Fn(f32) -> f32| for (v, ramp) in part.iter_mut().zip(&filter.ramp) { *v *= gain(*ramp); };
+    let scale = |part: &mut [f32], gain: &dyn Fn(f32) -> f32| for (v, ramp) in part.iter_mut().zip(&table.ramp) { *v *= gain(*ramp); };
     for part in [re, im] {
         if s == 0 { scale(&mut part[..RAMP], &|ramp| ramp); }
         if s == SYMBOLS - 1 { scale(&mut part[SYMBOL_SAMPLES - RAMP..], &|ramp| 1.0 - ramp); }
@@ -232,8 +253,8 @@ fn make_phasor(re: &mut [f32], im: &mut [f32], s: usize, phase: f64, speed: f64,
 // ---- the filter ----------------------------------------------------------------------------
 
 /// For each block of 16 samples of y = x c*: the sums of y, y cos and y sin.
-fn sum_blocks(x: &[f32], re: &[f32], im: &[f32], sums: &mut [Sums]) {
-    let ([c0, c1], [s0, s1]) = (FILTER.block_cos, FILTER.block_sin);
+fn sum_blocks(filter: &Filter, x: &[f32], re: &[f32], im: &[f32], sums: &mut [Sums]) {
+    let ([c0, c1], [s0, s1]) = (filter.block_cos, filter.block_sin);
     let blocks = x.chunks_exact(SUB_BLOCK).zip(re.chunks_exact(SUB_BLOCK)).zip(im.chunks_exact(SUB_BLOCK));
     for (sums, ((x, re), im)) in sums.iter_mut().zip(blocks) {
         let (x0, x1) = (load(x, 0), load(x, LANES));
@@ -244,27 +265,27 @@ fn sum_blocks(x: &[f32], re: &[f32], im: &[f32], sums: &mut [Sums]) {
 
 impl Estimate {
     /// The amplitude of the signal at the edges of the blocks.
-    fn amplitude(&mut self) {
-        let filter = &*FILTER;
+    fn amplitude(&mut self, filter: &Filter) {
+        let (blocks, half) = (filter.blocks, filter.blocks/2);
         let mut total = [0.0; 6];                             // running totals of y, y cos and y sin
         let mut slot = 0;
-        for edge in 0..=SUB_BLOCKS + HALF {
-            self.ring[slot] = total;                          // the totals at the last 251 edges
-            slot = if slot + 1 == RING { 0 } else { slot + 1 };
-            if edge >= HALF {
-                let q = edge - HALF;                          // its window covers the blocks q - HALF ... q + HALF - 1
+        for edge in 0..=SUB_BLOCKS + half {
+            self.ring[slot] = total;                          // the totals at the last edges
+            slot = if slot == blocks { 0 } else { slot + 1 };
+            if edge >= half {
+                let q = edge - half;                          // its window covers the blocks q - half ... q + half - 1
                 let mut window = total;
-                if q >= HALF { for (v, old) in window.iter_mut().zip(&self.ring[slot]) { *v -= old; } }
-                let mut gain = 0.5/(FILTER_LEN/2) as f64;
-                if q <= HALF { gain *= filter.start_gain[q]; }
-                if SUB_BLOCKS - q <= HALF { gain *= filter.stop_gain[SUB_BLOCKS - q]; }
-                let (cos, sin) = (filter.turn_cos[q%FILTER_BLOCKS], filter.turn_sin[q%FILTER_BLOCKS]);
+                if q >= half { for (v, old) in window.iter_mut().zip(&self.ring[slot]) { *v -= old; } }
+                let mut gain = 0.5/(filter.length/2) as f64;
+                if q <= half { gain *= filter.start_gain[q]; }
+                if SUB_BLOCKS - q <= half { gain *= filter.stop_gain[SUB_BLOCKS - q]; }
+                let (cos, sin) = (filter.turn_cos[q%blocks], filter.turn_sin[q%blocks]);
                 self.re[q] = ((window[0] + window[2]*cos + window[4]*sin)*gain) as f32;
                 self.im[q] = ((window[1] + window[3]*cos + window[5]*sin)*gain) as f32;
             }
             if let Some(sums) = self.sums.get(edge) {
                 let b = sums.map(f64::from);
-                let (c, s) = (filter.turn_cos[edge%FILTER_BLOCKS], filter.turn_sin[edge%FILTER_BLOCKS]);
+                let (c, s) = (filter.turn_cos[edge%blocks], filter.turn_sin[edge%blocks]);
                 let turned = [b[0], b[1], b[2]*c + -b[4]*s, b[3]*c + -b[5]*s, b[4]*c + b[2]*s, b[5]*c + b[3]*s];
                 for (total, v) in total.iter_mut().zip(turned) { *total += v; }
             }
@@ -311,8 +332,8 @@ impl Trial {
     fn power_left(&mut self, audio: &[f32], start: i32, re: &[f32], im: &[f32], freq: f32, fix: bool) -> f32 {
         let half = if fix { TRIAL_FFT_FIX } else { TRIAL_FFT };
         let x = &audio[at_signal(start)];
-        sum_blocks(x, re, im, &mut self.estimate.sums);
-        self.estimate.amplitude();
+        sum_blocks(&NORMAL, x, re, im, &mut self.estimate.sums);
+        self.estimate.amplitude(&NORMAL);
         // the samples of the signal that are in the recording, the first one at 0; after the signal it is always 0
         let rest = &mut self.rest;
         rest[..SIGNAL_SAMPLES].copy_from_slice(x);

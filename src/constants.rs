@@ -75,7 +75,7 @@ pub const BAND_ALIGN: usize = 256;                      // the kept band starts 
 pub const FILTER_LEN: usize = 4000;                     // length of the low-pass filter
 pub const SUB_BLOCK: usize = 16;                        // its output is computed every 16th sample
 pub const SUB_BLOCKS: usize = SIGNAL_SAMPLES/SUB_BLOCK;
-pub const FILTER_BLOCKS: usize = FILTER_LEN/SUB_BLOCK;
+pub const FILTER_LEN_LONG: usize = 9600;                // the same in the last stage of extra_deep
 pub const PHASE_BLOCK: usize = 32;                      // samples per phase block
 pub const TRIALS: usize = 3;                            // start times compared by the refinement
 pub const TRIAL_STEP: i32 = 90;                         // samples between them
@@ -94,7 +94,7 @@ pub const EARLY_MAX_DT: f32 = 0.396;                    // s: later signals are 
 pub const PASSES_FAST: usize = 2;                       // passes per stage at depth 1 ...
 pub const PASSES_FULL: usize = 3;                       //   ... and at depths 2 and 3
 pub const TRIED_TRACKER: i32 = 8;                       // added to the depth for failed candidates that were tried with the tracker
-pub const MAX_PASSES: usize = 10;                       // searches per recording
+pub const MAX_PASSES: usize = 12;                       // searches per recording
 
 // band searched, Hz
 pub const BAND_LOW: i32 = 200;
@@ -209,6 +209,12 @@ pub const TRACK_GAIN_MIN: f32 = 1e-32;
 pub const TRACK_PULSE: f32 = 2.2;                       // a symbol with this many times the usual noise was hit by a pulse
 pub const TRACK_WEAK_TONES: f32 = 6.4;                  // mean noise of the tones but the strongest, in units of one tone
 pub const TRACK_TONE_NOISE_MIN: f32 = 0.8;              // least noise of one tone, relative to the mean
+// A signal that does not decode is tried again as if other stations were in the way: with some tones that are hit by them,
+// then with other noise in each tone.
+pub const TRACK_HIT: f32 = 0.05;                        // share of the tones that are hit ...
+pub const TRACK_HIT_NOISE: f32 = 5.0;                   //   ... and their noise, relative to the usual
+pub const TRACK_CALM: f32 = 0.7;                        // the noise of a tone is the mean of this share of its powers, the weakest ...
+pub const TRACK_UNEVEN_MIN: f32 = 0.3;                  //   ... but at least this, relative to the mean of the tones
 // what a candidate has to reach: log of its probability against noise alone
 pub const TRACK_QUICK: f32 = 15.0;                      // in the quick test
 pub const TRACK_FIRST: f32 = 12.0;                      // with the first model
@@ -217,6 +223,7 @@ pub const TRACK_ALL: f32 = 25.0;                        // with all models
 // exact: this much, and this share of the evidence for a signal.
 pub const TRACK_CHECK_ERRORS: i32 = 24;
 pub const TRACK_CHECK_SLACK: f32 = 10.0;
+pub const TRACK_CHECK_SLACK_TEXT: f32 = 5.0;            // the same for a free text or telemetry, but not with the tracker
 pub const TRACK_CHECK_SHARE: f32 = 0.01;
 
 // a-priori decoding: the types of known message
@@ -407,6 +414,24 @@ pub const VHF_REPORT_BITS: usize = 3;
 pub const VHF_SERIAL_BITS: usize = 11;
 pub const VHF_SERIAL_MAX: i32 = 2047;
 
+// the countries of cty.dat
+pub const CTY_COUNTRY_END: char = ';';
+pub const CTY_FIELD_END: char = ':';
+pub const CTY_PREFIX_END: char = ',';
+pub const CTY_WAE: char = '*';                          // before the main prefix: only the Worked All Europe award counts the country
+pub const CTY_WHOLE: char = '=';                        // before a callsign that is listed by itself
+pub const CTY_MARKS: [char; 5] = ['(', '[', '<', '{', '~'];     // begin what differs from the country, behind a prefix
+pub const CTY_NUMBER: &str = "+-.0123456789";
+pub const CTY_CONTINENT_LEN: usize = 2;
+pub const CTY_CALL_LEN: std::ops::RangeInclusive<usize> = 3..=15;
+pub const CTY_NOWHERE: [&str; 2] = ["/MM", "/AM"];      // on the sea or in the air
+pub const CTY_NO_PREFIX_LETTERS: &str = "0123456789AMPQR";    // after a slash alone: says nothing about the country ...
+pub const CTY_NO_PREFIX: [&str; 7] = ["FD", "FF", "AM", "MM", "LH", "LT", "LGT"];   //   ... nor do these, ...
+pub const CTY_LOW_POWER: &str = "QRP";                  //   ... nor this, with any number of P behind it
+pub const CTY_GUANTANAMO: &str = "KG4";                 // with two letters it is Guantanamo Bay; other KG4 callsigns are in the USA
+pub const CTY_GUANTANAMO_LEN: [usize; 2] = [3, 5];
+pub const CTY_GUANTANAMO_OTHERS: &str = "K";
+
 // ==== 6  encoder =============================================================
 
 pub const RATE_LOW: u32 = SAMPLE_RATE as u32;
@@ -428,11 +453,16 @@ pub const VALUE_OFF: &str = "off";
 // decoder
 pub const OPT_PNG: &str = "--png";
 pub const OPT_EXTRA_DEEP: &str = "--extra-deep";
+pub const OPT_JSON: &str = "--json";
+pub const OPT_CTY: &str = "--cty.dat";                  // add the country of the caller
+pub const CTY_FILE: &str = "cty.dat";                   // next to the program, or in a folder above
 pub const OPT_REFINE_FIX: &str = "--refine-fix";        // for command lines made for earlier versions
 pub const OPT_THREADS: &str = "--threads";
 pub const EXT_WAV: &str = ".wav";
 pub const EXT_PNG: &str = ".png";
-pub const CSV_HEADER: &str = "filename, index, message, sync, SNR, dr, freq, nap, qual\n";
+pub const CSV_HEADER: &str = "filename, index, message, sync, SNR, dr, freq, nap, qual";
+pub const CSV_COUNTRY: &str = ", country";              // with --cty.dat, the last column
+pub const EXTRA_DEEP_MARK: &str = "*";                  // after the SNR of a message that only --extra-deep finds
 pub const ENV_SPECTROGRAM: &str = "FT8_SPECTROGRAM";
 pub const ENV_SPEC_FMIN: &str = "FT8_SPEC_FMIN";
 pub const ENV_SPEC_FMAX: &str = "FT8_SPEC_FMAX";

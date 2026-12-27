@@ -172,7 +172,20 @@ impl Demodulator {
                 && let Some(signal) = self.accept(place, context, Some(apriori))? { return Ok(Some(signal)); }
         }
         // the tracker has told that there is a signal
-        Ok(if is_signal { self.second_try(place, context) } else { None })
+        Ok(if is_signal { self.try_with_interference(place, context).or_else(|| self.second_try(place, context)) } else { None })
+    }
+
+    /// A signal is there, but it did not decode. Try again as if other stations were in the way: first with single tones that are
+    /// hit by them, then with different noise in each tone.
+    fn try_with_interference(&mut self, place: &Place, context: &Context) -> Option<Signal> {
+        let same = Place { is_second: true, ..*place };
+        for (uneven, hit) in [([1.0; TONES], true), (tracker::uneven_noise(&self.power), false)] {
+            let (tracker, mut tracked) = (made(&mut self.tracker), [0.0; BIT_PAD]);
+            tracker.prepare_for(&self.power, &self.amplitude, None, &uneven, hit);
+            if tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL && self.decode_tracked(&mut tracked, tracker_tries(context.depth))
+                && let Ok(Some(signal)) = self.accept(&same, context, None) { return Some(signal); }
+        }
+        None
     }
 
     /// A signal is there, but it did not decode. The best time and frequency for the sync symbols is not always the best for the
@@ -208,15 +221,17 @@ impl Demodulator {
     }
 
     /// The error correction has found a codeword: is it a message? What only depth 3 or a second try finds is checked more
-    /// strictly. Fails if the message is too weak to be believed; other soft bits will not help then. apriori: what was known
+    /// strictly. So is a free text, because any random bits are one. Fails if the message is too weak to be believed; other
+    /// soft bits will not help then. apriori: what was known
     fn accept(&mut self, place: &Place, context: &Context, apriori: Option<&Apriori>) -> Result<Option<Signal>, Failure> {
         let message = message_of(&self.ldpc.word);
         if message::unpack(message, context.calls, "", "").is_none() { return Ok(None); }
         let (tones, errors) = (ldpc_code::tones(message), self.ldpc.errors);
-        let is_strict = context.extra_deep || place.is_second || context.depth == DEPTH_DEEP;
-        if is_strict && errors > TRACK_CHECK_ERRORS && !self.is_believable(&tones, apriori.map_or(&NOTHING_KNOWN, |apriori| &apriori.known)) {
-            return Ok(None);
-        }
+        let is_free_text = message::is_free_text(message);
+        let is_strict = is_free_text || context.extra_deep || place.is_second || context.depth == DEPTH_DEEP;
+        let slack = if is_free_text && !context.extra_deep { TRACK_CHECK_SLACK_TEXT } else { TRACK_CHECK_SLACK };
+        let known = apriori.map_or(&NOTHING_KNOWN, |apriori| &apriori.known);
+        if is_strict && errors > TRACK_CHECK_ERRORS && !self.is_believable(&tones, known, slack) { return Ok(None); }
         let snr = self.snr(&tones, place.noise);
         if place.good <= SYNC_WEAK && snr < SNR_MIN { return Err(Failure::TryAgain); }
         let time = (place.start - 1) as f32*(1.0/DOWN_RATE as f32);
@@ -238,14 +253,15 @@ impl Demodulator {
 
     /// Is this message a much better explanation of the recording than a random one? The error correction finds some codeword near
     /// any soft bits if it searches long enough. Among 2^77 messages one is by chance better than the average by a factor of 2^77,
-    /// so a real one has to be better than that; by less if some bits were known.
-    fn is_believable(&mut self, tones: &tracker::Tones, known: &KnownBits) -> bool {
+    /// so a real one has to be better than that; by less if some bits were known. slack: a real one between strong neighbours can
+    /// miss that by a little.
+    fn is_believable(&mut self, tones: &tracker::Tones, known: &KnownBits, slack: f32) -> bool {
         let unknown = known[..MSG_BITS].iter().filter(|known| **known == 0).count();
         let tracker = made(&mut self.tracker);
         tracker.prepare(&self.power, &self.amplitude, Some(tones));
         let (message, any) = (tracker.evidence(Known::Tones(tones)), tracker.evidence(Known::Nothing));
         tracker.prepare(&self.power, &self.amplitude, None);  // as it was
-        message - any - LN_2 as f32*unknown as f32 >= -TRACK_CHECK_SLACK - TRACK_CHECK_SHARE*any
+        message - any - LN_2 as f32*unknown as f32 >= -slack - TRACK_CHECK_SHARE*any
     }
 
     /// Cuts the band freq - 1.5 ... freq + 8.5 tones out of the spectrum of the recording, moves freq to zero and transforms

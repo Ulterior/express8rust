@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::{env, fs, process};
 
-use express8rust::{DecodeOptions, Decoder, SAMPLE_RATE, SLOT_SAMPLES, Spectrogram, SpectrogramOptions, Wav, WavError, encode};
+use express8rust::{DecodeOptions, Decoder, Message, SAMPLE_RATE, SLOT_SAMPLES, Spectrogram, SpectrogramOptions, Wav, WavError, encode};
 
 /// A folder that is deleted at the end of the test.
 struct Folder(PathBuf);
@@ -49,6 +49,7 @@ fn wav_files() {
     assert_eq!(wav, Wav { sample_rate: 12000, samples: vec![0, 16383, -16383, 32767, -32767, 32767, -32767] });
     assert!(matches!(Wav::parse(&Wav::create(12000, &[[1.0], [1.0]])), Err(WavError::Format(_))));
     assert!(matches!(Wav::parse(&[0; 50]), Err(WavError::Format(_))));
+    assert_eq!(wav.to_bytes(), file);
     for length in 0..file.len() { assert_eq!(Wav::parse(&file[..length]).is_ok(), length >= 36, "{length}"); }
 }
 
@@ -87,6 +88,35 @@ fn encode_then_decode() {
     let mut picture = png::Decoder::new(std::io::Cursor::new(fs::read(folder.at("one.png")).unwrap())).read_info().unwrap();
     let mut pixels = vec![0; picture.output_buffer_size().unwrap()];
     assert_eq!(picture.next_frame(&mut pixels).unwrap().width, 1280);
+}
+
+#[test]
+fn json_and_countries() {
+    let folder = Folder::new("json");
+    const RECORDING: &str = "tests/recordings/240822_182015.wav";
+    let lines = |options: &[&str]| -> Vec<String> { text(run("decode", &[&[RECORDING, "2", "--extra-deep"], options].concat(), "")).lines().map(String::from).collect() };
+    let (plain, countries, json, full) = (lines(&[]), lines(&["--cty.dat"]), lines(&["--json"]), lines(&["--json", "--cty.dat"]));
+    let last: Vec<&str> = plain[plain.len() - 1].split(", ").collect();
+    assert_eq!([last[1], last[2], last[4], last[5], last[6], last[7]], ["8", "<...> OM8GT KN08", "-8*", "1.0", "481.2", "0"]);
+    let (rows, names): (Vec<&str>, Vec<&str>) = countries.iter().map(|line| line.rsplit_once(", ").unwrap()).unzip();
+    assert_eq!(rows, plain);
+    assert_eq!(names, ["country", "European Russia", "England", "European Russia", "Denmark", "European Russia", "European Russia", "Austria",
+        "European Russia", "Slovak Republic"]);
+    assert_eq!((json.len(), full.len()), (9, 9));
+    for (row, json) in plain[1..].iter().zip(&json) {
+        let row: Vec<&str> = row.split(", ").collect();
+        let snr = row[4].trim_end_matches('*');
+        assert_eq!(*json, format!("{{\"file\": \"{}\", \"index\": {}, \"message\": \"{}\", \"snr\": {snr}, \"dt\": {}, \"freq\": {}, \"sync\": {}, \"quality\": {}, \"extra_deep\": {}}}",
+            row[0], row[1], row[2], row[5], row[6], row[3], row[8], snr != row[4]));
+    }
+    assert!(full[1].ends_with("\"extra_deep\": false, \"caller\": {\"callsign\": \"G0FHM\", \"country\": \"England\", \"prefix\": \"G\", \"continent\": \"EU\", \
+\"cq_zone\": 14, \"itu_zone\": 27, \"latitude\": 52.77, \"longitude\": -1.47, \"utc_offset\": 0, \"wae_only\": false}}"), "{}", full[1]);
+    assert_eq!(code("decode", &[RECORDING, &format!("--cty.dat={}", folder.at("missing.dat"))]), 1);
+    let silent = folder.at("silent.wav");
+    fs::write(&silent, Wav { sample_rate: 12000, samples: vec![0; SLOT_SAMPLES] }.to_bytes()).unwrap();
+    assert_eq!(text(run("decode", &[&silent, "2", "--json"], "")), "");
+    let odd = Message { text: "a\"b\\c\u{1}".into(), snr: -3, time_offset: -0.01, frequency: 0.5, sync: 0.0, quality: 0.125, apriori_type: 0, extra_deep: true };
+    assert_eq!(odd.to_json(None, None, None), r#"{"message": "a\"b\\c\u0001", "snr": -3, "dt": -0.0, "freq": 0.5, "sync": 0.0, "quality": 0.12, "extra_deep": true}"#);
 }
 
 #[test]

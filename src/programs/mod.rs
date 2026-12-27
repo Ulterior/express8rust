@@ -31,7 +31,7 @@ pub fn finish(result: Result<(), Stop>) -> ExitCode {
 }
 
 /// Bytes as text: each one is a character. Files with callsigns and messages are read and written like this.
-fn from_latin1(bytes: &[u8]) -> String {
+pub(crate) fn from_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|b| *b as char).collect()
 }
 fn to_latin1(text: &str) -> Vec<u8> {

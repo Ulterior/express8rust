@@ -1,6 +1,6 @@
 [package]
 name = "express8rust"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Leo, LY1H"]
@@ -10,13 +10,16 @@ repository = "https://github.com/Ulterior/express8rust"
 readme = "README.md"
 keywords = ["ft8", "wsjt-x", "ham-radio", "decoder", "encoder"]
 categories = ["science", "multimedia::audio", "command-line-utilities"]
-include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
+include = ["/src", "/cty.dat", "/README.md", "/LICENSE", "/NOTICE"]
 
 [dependencies]
 png = "0.18"        # picture files
 rayon = "1.12"      # threads
 rustfft = "6.4"     # Fourier transforms
 wide = "1.8"        # vectors
+
+[workspace]
+members = ["examples/kiwi-sdr-skimmer"]
 
 [lints.rust]
 unsafe_code = "forbid"

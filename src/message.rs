@@ -113,6 +113,10 @@ fn i3(bits: Message) -> u32 {
 fn n3(bits: Message) -> u32 {
     (bits >> TYPE_BITS & TYPE_MASK) as u32
 }
+/// Is it a free text or telemetry? Any random bits are one.
+pub fn is_free_text(bits: Message) -> bool {
+    i3(bits) == I3_N3 && matches!(n3(bits), N3_FREE_TEXT | N3_TELEMETRY)
+}
 
 // ---- callsigns -----------------------------------------------------------------------------
 

@@ -2,14 +2,15 @@
 //! Command-line decoder: a WAV file of 15 s in, one line per message out.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::Instant;
 use std::{env, fs, io};
 
 use super::{Stop, from_latin1, to_latin1};
 use crate::constants::*;
-use crate::{DecodeOptions, Decoder, Depth, Message, Spectrogram, SpectrogramOptions, SyncCurve, Wav, WavError};
+use crate::{Countries, DecodeOptions, Decoder, Depth, Message, Spectrogram, SpectrogramOptions, SyncCurve, Wav, WavError};
 
-const USAGE: &str = "usage: express8rust-decode <wav> [depth] [hashtable_file] [--png[=FILE]] [--extra-deep] [--threads N]";
+const USAGE: &str = "usage: express8rust-decode <wav> [depth] [hashtable_file] [--png[=FILE]] [--extra-deep] [--json] [--cty.dat[=FILE]] [--threads N]";
 
 fn bad_usage(message: &str) -> Stop {
     Stop::new(EXIT_USAGE, format!("{message}\n{USAGE}"))
@@ -18,12 +19,16 @@ fn bad_usage(message: &str) -> Stop {
 /// Runs the program. The arguments are without its name.
 pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Stop> {
     let begin = Instant::now();
-    let (mut picture, mut threads_text, mut extra_deep, mut refine_fix, mut words) = (None, None, false, false, Vec::new());
+    let (mut picture, mut threads_text, mut country_file, mut words) = (None, None, None, Vec::new());
+    let (mut extra_deep, mut refine_fix, mut json) = (false, false, false);
     let mut args = args;
     while let Some(arg) = args.next() {
         match arg.split_once('=').unwrap_or((&arg, "")) {
             (OPT_EXTRA_DEEP, "") => extra_deep = true,
             (OPT_REFINE_FIX, "") => refine_fix = true,
+            (OPT_JSON, "") => json = true,
+            (OPT_CTY, _) if !arg.contains('=') => country_file = Some(standard_country_file()),
+            (OPT_CTY, file) => country_file = Some(file.into()),
             (OPT_PNG, file) => picture = Some(file.to_string()),
             (OPT_THREADS, _) if !arg.contains('=') => threads_text = Some(args.next().unwrap_or_default()),
             (OPT_THREADS, count) => threads_text = Some(count.to_string()),
@@ -47,6 +52,10 @@ pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dy
         None => env::var(ENV_THREADS).ok().and_then(|text| to_count(&text)),
     };
 
+    let countries = match country_file {
+        Some(file) => Some(Countries::read(&file).map_err(|_| Stop::new(EXIT_BAD_INPUT, format!("cannot read {}", file.display())))?),
+        None => None,
+    };
     let wav = Wav::read(file).map_err(|error| match error {
         WavError::Io(_) => Stop::new(EXIT_BAD_INPUT, format!("cannot open {file}")),
         WavError::Format(what) => Stop::new(EXIT_BAD_INPUT, what),
@@ -61,10 +70,21 @@ pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dy
     let mut messages = decoder.decode(samples, &DecodeOptions { depth, extra_deep, refine_fix, ..Default::default() });
     messages.truncate(MAX_RESULTS);
 
-    let mut text = String::from(CSV_HEADER);
+    let mut text = String::new();
+    if !json { text += &format!("{CSV_HEADER}{}\n", if countries.is_some() { CSV_COUNTRY } else { "" }); }
     for (i, m) in messages.iter().enumerate() {
-        text += &format!("{file}, {i}, {}, {:.1}, {}, {:.1}, {:.1}, {}, {:.2}\n", m.text, m.sync, m.snr, m.time_offset, m.frequency,
+        if json {
+            text += &(m.to_json(Some(file), Some(i), countries.as_ref()) + "\n");
+            continue;
+        }
+        let mark = if m.extra_deep { EXTRA_DEEP_MARK } else { "" };
+        text += &format!("{file}, {i}, {}, {:.1}, {}{mark}, {:.1}, {:.1}, {}, {:.2}", m.text, m.sync, m.snr, m.time_offset, m.frequency,
             m.apriori_type, m.quality);
+        if let Some(countries) = &countries {
+            let country = Countries::sender_of(&m.text).and_then(|sender| countries.find(sender));
+            text += &format!(", {}", country.map_or(String::new(), |country| country.name));
+        }
+        text.push('\n');
     }
     // nobody may be left to read it, or the messages: then there is nothing to do about it
     let mut tell = |line: String| { let _ = writeln!(err, "{line}"); };
@@ -84,6 +104,14 @@ pub fn run(args: impl Iterator<Item = String>, out: &mut dyn Write, err: &mut dy
     }
     tell(format!("elapsed {:.3} s", begin.elapsed().as_secs_f64()));
     Ok(())
+}
+
+/// The country list is next to the program, or in a folder above.
+fn standard_country_file() -> PathBuf {
+    let program = env::current_exe().unwrap_or_default();
+    let mut places = program.ancestors().skip(1).map(|folder| folder.join(CTY_FILE));
+    let beside = places.next().unwrap_or_default();
+    if beside.is_file() { beside } else { places.find(|file| file.is_file()).unwrap_or(beside) }
 }
 
 /// Returns whether there was anything to draw.

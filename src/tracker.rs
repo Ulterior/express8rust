@@ -263,6 +263,28 @@ pub fn quick_test(power: &Power) -> f32 {
     total + product.ln()
 }
 
+/// The log of the likelihood of the powers of a symbol, relative to the noise, if there is only noise and a few tones are hit,
+/// against the usual noise.
+#[inline(always)]
+fn less_likely(ratio: f32x8) -> f32x8 {
+    let x = ratio*all(1.0 - 1.0/TRACK_HIT_NOISE);
+    let some = exp(-x)*all(1.0 - TRACK_HIT) + all(TRACK_HIT/TRACK_HIT_NOISE);
+    -x - f32x8::from_array(some.to_array().map(|v| ln(v as f64) as f32))
+}
+
+/// The noise of each tone relative to the mean, from the weakest of its powers: the signal is in it only now and then.
+pub fn uneven_noise(power: &Power) -> [f32; TONES] {
+    let calm: [f64; TONES] = std::array::from_fn(|t| {
+        let is_free = |k: usize| !is_erased(&power[k]) && sync_of(k).is_none_or(|i| COSTAS[i] != t);
+        let mut powers: Vec<f32> = (0..SYMBOLS).filter(|k| is_free(*k)).map(|k| power[k][t]).collect();
+        powers.sort_by(f32::total_cmp);
+        let few = (TRACK_CALM*powers.len() as f32) as usize;
+        if few > 0 { powers[..few].iter().map(|p| *p as f64).sum::<f64>()/few as f64 } else { 0.0 }
+    });
+    let mean = calm.iter().sum::<f64>()/TONES as f64;
+    calm.map(|calm| if mean > 0.0 { ((calm/mean) as f32).max(TRACK_UNEVEN_MIN) } else { 1.0 })
+}
+
 // ---- from symbol to symbol -----------------------------------------------------------------
 
 /// The gain times the likelihood of a symbol, summed over the tones, and its sum for each model: one vector for fading models,
@@ -422,6 +444,13 @@ impl Tracker {
 
     /// Prepares the likelihoods of the symbols. tones: those of the message, if one is known.
     pub fn prepare(&mut self, power: &Power, amplitude: &Amplitude, tones: Option<&Tones>) {
+        self.prepare_for(power, amplitude, tones, &[1.0; TONES], false);
+    }
+
+    /// The same if there may be other stations in the way. uneven: the noise of each tone relative to the mean. hit: a small
+    /// share of the tones may have far more noise than usual. A tone much stronger than the signal can be then says little,
+    /// instead of being strong evidence.
+    pub fn prepare_for(&mut self, power: &Power, amplitude: &Amplitude, tones: Option<&Tones>, uneven: &[f32; TONES], hit: bool) {
         static AMPLITUDES: LazyLock<[f32; SETS]> = LazyLock::new(|| {
             // of fading: equally likely, with a Rayleigh distribution of mean square 1
             std::array::from_fn(|l| if l == 0 { 1.0 } else { (-(1.0 - (l as f64 - 0.5)/TRACK_LEVELS as f64).ln()).sqrt() as f32 })
@@ -433,7 +462,7 @@ impl Tracker {
         self.is_ready = false;
         let sync = Levels::of_sync(power);
         let (levels, noises) = tones.map_or((sync, [sync.noise; TONES]), |tones| Levels::of_message(power, tones, sync));
-        let noises = load(&noises, 0);
+        let noises = load(&noises, 0)*load(uneven, 0);
         let root = levels.signal.sqrt();
         for (k, p) in power.iter().enumerate() {
             let like = &mut self.like[k];
@@ -452,16 +481,18 @@ impl Tracker {
                 }
             };
             let (noise, size) = (noises*all(more), v.sqrt());
-            let top = AMPLITUDES.map(|a| largest((all(2.0*a*root)*size - all(a*root*(a*root)))/noise));
+            let less = if hit { less_likely(v/noise) } else { all(0.0) };
+            let top = AMPLITUDES.map(|a| largest((all(2.0*a*root)*size - all(a*root*(a*root)))/noise + less));
             let top_fading = top[1..].iter().fold(f32::NEG_INFINITY, |most, v| most.max(*v));
             self.top[k] = (top[0], top_fading);
+            let less = less.to_array();
             let (noise, r, i) = (noise.to_array(), amplitude[k].0.to_array(), amplitude[k].1.to_array());
             for (b, like) in like.iter_mut().enumerate() {
                 let n = noise[GRAY_MAP[b]];
                 for (l, pair) in like.as_chunks_mut::<{ PHASES/LANES }>().0.iter_mut().enumerate() {
                     let a = AMPLITUDES[l]*root;
                     let slope = 2.0*a/n;
-                    let z = all(-a*a/n - if l == 0 { top[0] } else { top_fading });
+                    let z = all(-a*a/n - if l == 0 { top[0] } else { top_fading } + less[GRAY_MAP[b]]);
                     let x = all(slope*r[b])*cos + all(slope*i[b])*sin;
                     *pair = [exp(z + x), exp(z - x)];         // the second one is half a turn further
                 }

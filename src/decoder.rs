@@ -107,6 +107,8 @@ pub struct Message {
     pub quality: f32,
     /// Type of a-priori information used, 0 if none.
     pub apriori_type: i32,
+    /// Only the extra deep steps found it.
+    pub extra_deep: bool,
 }
 
 /// How well each frequency matched the sync tones in the first search, for the curve in the spectrogram.
@@ -144,8 +146,9 @@ impl Sample for f32 {
 /// Depth Normal has three stages, like WSJT-X while the audio is coming in: decode; subtract those signals from fresh audio;
 /// decode what is left. Each decoding stage makes up to 3 passes of search, decode every candidate, subtract the signals found.
 /// For everything beyond depth Normal one more stage follows: all signals found so far are taken out of fresh audio, with the
-/// corrected time refinement, and depth Deep or the channel tracker (`extra_deep`) looks at what is left. It only adds messages,
-/// so nothing that depth Normal decodes can be lost.
+/// corrected time refinement, and depth Deep or the channel tracker (`extra_deep`) looks at what is left. With the tracker
+/// it then runs once more, with a longer filter for the subtraction, which leaves more of the stations that are almost on top
+/// of another one. These stages only add messages, so nothing that depth Normal decodes can be lost.
 ///
 /// All candidates of a pass see the same audio, so they are decoded in parallel. Their results are then used in the order of
 /// the candidates, so the messages do not depend on the number of threads.
@@ -164,6 +167,8 @@ pub struct Decoder {
     /// What was found so far, and as it is reported.
     signals: Vec<Signal>,
     messages: Vec<Message>,
+    /// The refined start of each signal, once it is known, see Subtractor::remove.
+    starts: Vec<Option<i32>>,
     /// Which of them this stage knows.
     mine: HashSet<usize>,
     sync: Option<SyncCurve>,
@@ -218,6 +223,7 @@ impl Decoder {
             middle: vec![0.0; AUDIO_LENGTH],
             signals: Vec::new(),
             messages: Vec::new(),
+            starts: Vec::new(),
             mine: HashSet::new(),
             sync: None,
             workers,
@@ -250,15 +256,17 @@ impl Decoder {
         let apriori = if options.apriori { message::known(&settings.my_call, &settings.his_call, options.qso_state as usize) } else { Vec::new() };
         self.signals.clear();
         self.messages.clear();
+        self.starts.clear();
         self.band.reset();
         self.sync = None;
         self.audio.copy_from_slice(&self.received);
         if options.depth == Depth::Fast {
-            self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, false);
+            self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, false, false);
         } else {
-            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, false);
+            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, false, false);
             self.full_stage(&settings, &apriori);
-            if settings.extra_deep || options.depth == Depth::Deep || options.refine_fix { self.one_more_stage(&settings, &apriori); }
+            if settings.extra_deep || options.depth == Depth::Deep || options.refine_fix { self.one_more_stage(&settings, &apriori, false); }
+            if settings.extra_deep { self.one_more_stage(&settings, &apriori, true); }
         }
         std::mem::take(&mut self.messages)
     }
@@ -267,24 +275,26 @@ impl Decoder {
     fn full_stage(&mut self, settings: &Settings, apriori: &[Apriori]) {
         self.middle.copy_from_slice(&self.received);
         for signal in self.signals.iter().filter(|signal| is_early(signal)) {
-            self.subtractor.remove(&self.workers, &mut self.middle, signal, false, false);
+            self.subtractor.remove(&self.workers, &mut self.middle, signal, false, false, None, false);
         }
         // continue from there, with the end as received
         let (start, end) = self.audio.split_at_mut(LEAD_IN + MIDDLE_SAMPLES);
         start.copy_from_slice(&self.middle[..LEAD_IN + MIDDLE_SAMPLES]);
         end.copy_from_slice(&self.received[LEAD_IN + MIDDLE_SAMPLES..]);
         for signal in self.signals.iter().filter(|signal| !is_early(signal)) {
-            self.subtractor.remove(&self.workers, &mut self.audio, signal, true, false);
+            self.subtractor.remove(&self.workers, &mut self.audio, signal, true, false, None, false);
         }
-        self.passes(settings, PASSES_FULL, SYNCMIN_NORMAL, apriori, self.signals.len(), false);
+        self.passes(settings, PASSES_FULL, SYNCMIN_NORMAL, apriori, self.signals.len(), false, false);
     }
 
-    /// What goes beyond depth 2, on what is left of the recording.
-    fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori]) {
+    /// What goes beyond depth 2, on what is left of the recording. is_long: with the longer filter
+    fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori], is_long: bool) {
         self.audio.copy_from_slice(&self.received);
-        for signal in &self.signals { self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true); }
+        for (signal, start) in self.signals.iter().zip(&mut self.starts) {
+            *start = self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true, *start, is_long);
+        }
         let threshold = if settings.extra_deep { SYNCMIN_TRACK } else if settings.depth == DEPTH_DEEP { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
-        self.passes(settings, PASSES_FULL, threshold, apriori, 0, true);
+        self.passes(settings, PASSES_FULL, threshold, apriori, 0, true, is_long);
     }
 
     /// Decodes and subtracts the signals in the audio.
@@ -292,8 +302,9 @@ impl Decoder {
     /// * count: most passes to make
     /// * threshold: least strength of a candidate
     /// * known: how many of the signals were already known at the start
-    /// * is_beyond: is this the stage that goes beyond depth 2?
-    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, is_beyond: bool) {
+    /// * is_beyond: is this a stage that goes beyond depth 2?
+    /// * is_long: subtract with the longer filter
+    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, is_beyond: bool, is_long: bool) {
         let track = is_beyond && settings.extra_deep;
         let full = if is_beyond { settings.depth } else { settings.depth.min(DEPTH_NORMAL) };
         self.mine = (0..known).collect();
@@ -327,7 +338,7 @@ impl Decoder {
             for (candidate, result) in candidates.into_iter().zip(results) {
                 match result {
                     Ok(signal) => {
-                        self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false);
+                        self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false, None, is_long);
                         self.add(signal, settings, is_beyond);
                     }
                     Err(Failure::TryAgain) => {}
@@ -357,7 +368,9 @@ impl Decoder {
             sync: signal.sync,
             quality: 1.0 - (signal.errors as f32 + signal.distance)/QUAL_SCALE,
             apriori_type: signal.apriori,
+            extra_deep: is_beyond && settings.extra_deep,
         });
         self.signals.push(signal);
+        self.starts.push(None);
     }
 }

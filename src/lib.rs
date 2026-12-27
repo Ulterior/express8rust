@@ -24,12 +24,14 @@ mod baseline;
 mod callsigns;
 #[allow(missing_docs)]
 mod constants;
+mod countries;
 mod decoder;
 mod demodulator;
 mod encoder;
 mod fft;
 mod font;
 mod gfsk;
+mod json;
 mod ldpc_code;
 mod ldpc_decoder;
 mod ldpc_tables;
@@ -47,6 +49,7 @@ mod wav;
 mod workers;
 
 pub use callsigns::Callsigns;
+pub use countries::{Countries, Country};
 pub use decoder::{DecodeOptions, Decoder, Depth, Message, QsoState, Sample, SyncCurve};
 pub use encoder::{MessageError, encode, tones};
 pub use spectrogram::{Level, Spectrogram, SpectrogramOptions};

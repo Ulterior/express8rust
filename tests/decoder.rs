@@ -38,8 +38,9 @@ fn compare(file: &str, options: DecodeOptions) {
         for (m, row) in found.iter().zip(rows) {
             let printed = [format!("{:.1}", m.sync), m.snr.to_string(), format!("{:.1}", m.time_offset), format!("{:.1}", m.frequency),
                 m.apriori_type.to_string(), format!("{:.2}", m.quality)];
+            assert_eq!(m.extra_deep, row[4].ends_with('*'), "{name}: {}", m.text);
             for (printed, expected) in printed.iter().zip(&row[3..]) {
-                let (a, b): (f64, f64) = (printed.parse().unwrap(), expected.parse().unwrap());
+                let (a, b): (f64, f64) = (printed.parse().unwrap(), expected.trim_end_matches('*').parse().unwrap());
                 assert!((a - b).abs() < 0.11, "{name}: {} {printed} {expected}", m.text);
             }
         }
