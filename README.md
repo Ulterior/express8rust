@@ -43,7 +43,7 @@ That found 10 to 16 more messages in the 54 test recordings and lost none.
 
 | Project | Depth 1 ST | Depth 2 ST | Depth 3 ST | Depth 1 MT4 | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 15 ms | 36 ms | 87 ms | 9 ms | 22 ms | 52 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 15 ms | 34 ms | 75 ms | 9 ms | 20 ms | 44 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 114 ms | 240 ms | 504 ms | 94 ms | 214 ms | 402 ms |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 45 ms | 96 ms | 202 ms | 25 ms | 54 ms | 114 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 73 ms | 148 ms | 297 ms | 39 ms | 81 ms | 169 ms |
@@ -60,7 +60,7 @@ versions 1.4.4 and 1.4.0, find 502:
 
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
-| [express8c](https://github.com/Ulterior/express8c) (C) | 144 ms | 259 ms | 87 ms | 148 ms |
+| [express8c](https://github.com/Ulterior/express8c) (C) | 128 ms | 235 ms | 73 ms | 131 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 841 ms | 1505 ms | 625 ms | 1002 ms |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 313 ms | 458 ms | 176 ms | 253 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 577 ms | 914 ms | 319 ms | 476 ms |
