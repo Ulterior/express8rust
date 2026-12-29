@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::band::{Band, Failure};
 use crate::callsigns::Callsigns;
 use crate::constants::*;
-use crate::demodulator::{Apriori, Context, Demodulator, Signal};
+use crate::demodulator::{Apriori, Context, Demodulator, Noise, Signal};
 use crate::ldpc_code::Message as MessageBits;
 use crate::message;
 use crate::search::Search;
@@ -149,7 +149,11 @@ impl Sample for f32 {
 /// For everything beyond depth Normal one more stage follows: all signals found so far are taken out of fresh audio, with the
 /// corrected time refinement, and depth Deep or the channel tracker (`extra_deep`) looks at what is left. With the tracker
 /// it then runs once more, with a longer filter for the subtraction, which leaves more of the stations that are almost on top
-/// of another one. These stages only add messages, so nothing that depth Normal decodes can be lost.
+/// of another one. Before the last stage of `extra_deep` the amplitudes of all stations that overlap are found together, and the tracker
+/// looks once more. These stages only add messages, so nothing that the ones before have decoded can be lost.
+///
+/// Every signal that is subtracted changes a little what is found after it, and now and then a message gets lost by that. So the finds
+/// of the methods that were added last (`Signal::extra`) wait for the last stage of `extra_deep`.
 ///
 /// All candidates of a pass see the same audio, so they are decoded in parallel. Their results are then used in the order of
 /// the candidates, so the messages do not depend on the number of threads.
@@ -170,7 +174,11 @@ pub struct Decoder {
     messages: Vec<Message>,
     /// The refined start of each signal, once it is known, see Subtractor::remove.
     starts: Vec<Option<i32>>,
-    /// Which of them this stage knows.
+    /// For how many of them it has been looked for.
+    refined: usize,
+    /// Finds that wait for the last stage, and their text.
+    extras: Vec<(Signal, String)>,
+    /// Which signals this stage knows.
     mine: HashSet<usize>,
     sync: Option<SyncCurve>,
 }
@@ -203,11 +211,13 @@ enum Stage {
     /// One more with the channel tracker, and after that with the longer filter for the subtraction, too.
     Tracker,
     TrackerLong,
+    /// The tracker once more, after a cleaner subtraction of the stations that overlap.
+    Last,
 }
 
 impl Stage {
     fn tracks(self) -> bool {
-        matches!(self, Self::Tracker | Self::TrackerLong)
+        matches!(self, Self::Tracker | Self::TrackerLong | Self::Last)
     }
 }
 
@@ -243,6 +253,8 @@ impl Decoder {
             signals: Vec::new(),
             messages: Vec::new(),
             starts: Vec::new(),
+            refined: 0,
+            extras: Vec::new(),
             mine: HashSet::new(),
             sync: None,
             workers,
@@ -276,6 +288,9 @@ impl Decoder {
         self.signals.clear();
         self.messages.clear();
         self.starts.clear();
+        self.refined = 0;
+        self.extras.clear();
+        self.band.reuse = REUSE_CHANGE;
         self.band.reset();
         self.sync = None;
         self.audio.copy_from_slice(&self.received);
@@ -290,6 +305,7 @@ impl Decoder {
             }
             // the tracker misses a few messages that the methods of depth 3 find
             if options.depth == Depth::Deep || options.refine_fix && !settings.extra_deep { self.one_more_stage(&settings, &apriori, Stage::Beyond); }
+            if settings.extra_deep { self.last_stage(&settings, &apriori); }
         }
         self.merge_doubles();
         std::mem::take(&mut self.messages)
@@ -313,12 +329,32 @@ impl Decoder {
 
     /// What goes beyond depth 2, on what is left of the recording.
     fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori], stage: Stage) {
-        self.audio.copy_from_slice(&self.received);
-        for (signal, start) in self.signals.iter().zip(&mut self.starts) {
-            *start = self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true, *start, stage == Stage::TrackerLong);
-        }
+        self.band.reuse = REUSE_CHANGE_DEEP;
+        self.remove_all(stage == Stage::TrackerLong);
         let threshold = if stage.tracks() { SYNCMIN_TRACK } else if settings.depth == DEPTH_DEEP { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
         self.passes(settings, PASSES_FULL, threshold, apriori, 0, stage);
+    }
+
+    /// Takes all signals out of fresh audio, and finds the starts that are not known yet.
+    fn remove_all(&mut self, is_long: bool) {
+        self.audio.copy_from_slice(&self.received);
+        for (signal, start) in self.signals.iter().zip(&mut self.starts) {
+            *start = self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true, *start, is_long);
+        }
+        self.refined = self.signals.len();
+    }
+
+    /// The last stage of extra_deep.
+    fn last_stage(&mut self, settings: &Settings, apriori: &[Apriori]) {
+        for (signal, text) in std::mem::take(&mut self.extras) {  // now they take part, too
+            let is_known = self.messages.iter().zip(&self.signals).any(|(message, other)| message.text == text || other.message == signal.message);
+            if !is_known && self.messages.len() < MAX_DECODES { self.keep(signal, text, true); }
+        }
+        if self.refined < self.signals.len() { self.remove_all(false); }
+        self.audio.copy_from_slice(&self.received);
+        self.band.reuse = REUSE_CHANGE_LAST;
+        self.subtractor.remove_together(&self.workers, &mut self.audio, &self.signals, &self.starts);
+        self.passes(settings, PASSES_FULL, SYNCMIN_TRACK, apriori, 0, Stage::Last);
     }
 
     /// Decodes and subtracts the signals in the audio.
@@ -352,15 +388,21 @@ impl Decoder {
                 apriori,
                 qso_freq: settings.qso_freq,
             };
-            let (noise, demodulators) = (&self.search.noise, &self.demodulators);
+            let (search, demodulators) = (&self.search, &self.demodulators);
             let results = self.workers.run(candidates.iter().collect(), |candidate, worker| {
-                let level = noise[(candidate.freq/SPEC_DF + 0.5).floor() as usize - 1];
-                demodulators.of(worker).decode(candidate, DB_PER_BEL.powf(BEL_PER_DB*(level - BASE_REF_DB)), &context)
+                let level = |noise: &[f32]| DB_PER_BEL.powf(BEL_PER_DB*(noise[(candidate.freq/SPEC_DF + 0.5).floor() as usize - 1] - BASE_REF_DB));
+                let printed = level(&search.noise);
+                let least = if settings.extra_deep && stage != Stage::Normal { printed.min(level(&search.noise_in_parts)) } else { printed };
+                let again = track && depth == DEPTH_DEEP && context.band.would_fail(candidate, TRIED_TRACKER + DEPTH_NORMAL, !apriori.is_empty());
+                demodulators.of(worker).decode(candidate, Noise { printed, least }, again, &context)
             });
             for (candidate, result) in candidates.into_iter().zip(results) {
                 match result {
                     Ok(signal) => {
-                        self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false, None, is_long);
+                        if let Some(failure) = signal.extra && failure != Failure::TryAgain { self.band.record_failure(candidate, method, failure); }
+                        if signal.extra.is_none() || stage == Stage::Last {
+                            self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false, None, is_long);
+                        }
                         self.add(signal, settings, stage);
                     }
                     Err(Failure::TryAgain) => {}
@@ -379,9 +421,17 @@ impl Decoder {
         let is_same = |other: &Signal| stage != Stage::Normal && other.message == signal.message;
         let known = self.messages.iter().zip(&self.signals).position(|(message, other)| message.text == text || is_same(other));
         if let Some(i) = known && is_same(&self.signals[i]) { self.messages[i].text.clone_from(&text); }  // it may know the callsign
+        if signal.extra.is_some() && stage != Stage::Last {
+            if known.is_none() && self.extras.iter().all(|(other, _)| other.message != signal.message) { self.extras.push((signal, text)); }
+            return;
+        }
         if known.is_none() && self.messages.len() >= MAX_DECODES { return; }
         self.mine.insert(known.unwrap_or(self.messages.len()));
-        if known.is_some() { return; }
+        if known.is_none() { self.keep(signal, text, stage.tracks()); }
+    }
+
+    /// A new signal, and what is reported about it.
+    fn keep(&mut self, signal: Signal, text: String, extra_deep: bool) {
         self.messages.push(Message {
             text,
             snr: round(signal.snr),
@@ -390,7 +440,7 @@ impl Decoder {
             sync: signal.sync,
             quality: 1.0 - (signal.errors as f32 + signal.distance)/QUAL_SCALE,
             apriori_type: signal.apriori,
-            extra_deep: stage.tracks(),
+            extra_deep,
         });
         self.signals.push(signal);
         self.starts.push(None);

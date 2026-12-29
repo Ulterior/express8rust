@@ -75,7 +75,13 @@ pub const BAND_ALIGN: usize = 256;                      // the kept band starts 
 pub const FILTER_LEN: usize = 4000;                     // length of the low-pass filter
 pub const SUB_BLOCK: usize = 16;                        // its output is computed every 16th sample
 pub const SUB_BLOCKS: usize = SIGNAL_SAMPLES/SUB_BLOCK;
-pub const FILTER_LEN_LONG: usize = 9600;                // the same in the last stage of extra_deep
+pub const FILTER_LEN_LONG: usize = 9600;                // the same in the second stage of extra_deep
+pub const TOGETHER_NEAR: f32 = 50.0;                    // Hz: stations closer than this overlap; their amplitudes are found together, ...
+pub const TOGETHER_STEP: usize = 64;                    //   ... at every 64th sample, ...
+pub const TOGETHER_TASK: usize = 64;                    //   ... this many points per task, ...
+pub const TOGETHER_ROUNDS: usize = 15;                  //   ... in this many rounds, ...
+pub const TOGETHER_DAMP: f32 = 0.01;                    //   ... a little too small, in case two of them are hardly different
+pub const TOGETHER_LEAST: f32 = 1e-4;                   // less of the filter's window than this is none
 pub const PHASE_BLOCK: usize = 32;                      // samples per phase block
 pub const TRIALS: usize = 3;                            // start times compared by the refinement
 pub const TRIAL_STEP: i32 = 90;                         // samples between them
@@ -99,7 +105,7 @@ pub const EARLY_MAX_DT: f32 = 0.396;                    // s: later signals are 
 pub const PASSES_FAST: usize = 2;                       // passes per stage at depth 1 ...
 pub const PASSES_FULL: usize = 3;                       //   ... and at depths 2 and 3
 pub const TRIED_TRACKER: i32 = 8;                       // added to the depth for failed candidates that were tried with the tracker
-pub const MAX_PASSES: usize = 15;                       // searches per recording
+pub const MAX_PASSES: usize = 18;                       // searches per recording
 
 // band searched, Hz
 pub const BAND_LOW: i32 = 200;
@@ -150,8 +156,10 @@ pub const SNR_NOISE_SCALE: f32 = 3.0e6;
 pub const SNR_RATIO_MIN: f32 = 0.1;                     // below this ...
 pub const SNR_RATIO_FLOOR: f32 = 0.001;                 //   ... the ratio counts as this
 pub const QUAL_SCALE: f32 = 60.0;                       // quality = 1 - (errors + distance)/60
-pub const REUSE_CHANGE: f64 = 1e-8;                   // a failed candidate is tried again if its band
-                                                        // changed by more than this share of its energy
+pub const REUSE_CHANGE: f64 = 1e-8;                     // a failed candidate is tried again if its band
+                                                        // changed by more than this share of its energy, ...
+pub const REUSE_CHANGE_DEEP: f64 = 1e-4;                //   ... beyond depth 2 ...
+pub const REUSE_CHANGE_LAST: f64 = 1e-2;                //   ... and in the last stage of extra_deep
 
 // noise baseline
 pub const BASE_SEGMENTS: usize = 10;
@@ -215,7 +223,7 @@ pub const TRACK_PULSE: f32 = 2.2;                       // a symbol with this ma
 pub const TRACK_WEAK_TONES: f32 = 6.4;                  // mean noise of the tones but the strongest, in units of one tone
 pub const TRACK_TONE_NOISE_MIN: f32 = 0.8;              // least noise of one tone, relative to the mean
 // A signal that does not decode is tried again as if other stations were in the way: with some tones that are hit by them,
-// then with other noise in each tone.
+// then with other noise in each tone, then with both.
 pub const TRACK_HIT: f32 = 0.05;                        // share of the tones that are hit ...
 pub const TRACK_HIT_NOISE: f32 = 5.0;                   //   ... and their noise, relative to the usual
 pub const TRACK_CALM: f32 = 0.7;                        // the noise of a tone is the mean of this share of its powers, the weakest ...
@@ -241,6 +249,8 @@ pub const TRACK_CHECK_LEAST_TEXT: f32 = 0.0;
 pub const TRACK_LEAST_FIRST: f32 = -15.0;               // in the first round: -8
 pub const TRACK_LEAST_ROUNDS: f32 = 5.0;                // in the first round, for more rounds: 11
 pub const TRACK_LEAST_LAST: f32 = 8.0;                  // in the last round: 15
+pub const TRACK_LEAST_OTHERS: f32 = 45.0;               // in the first round, to try those of the decoder without the tracker, too
+pub const OSD_LEAST_MORE: f32 = 12.0;                   // for more than the first set of sums from belief propagation
 pub const INFORMATION_STEPS: usize = 16;                // table of the information in a soft bit: steps for 1 ...
 pub const INFORMATION_SIZE: usize = 256;                //   ... and all of them
 
@@ -544,7 +554,7 @@ pub const EXIT_NOT_POSSIBLE: i32 = 51;                  // the message cannot be
 pub const EXIT_OUTPUT: i32 = 60;
 pub const EXIT_INPUT: i32 = 70;
 pub const EXIT_MESSAGE_COUNT: i32 = 255;
-pub const MAX_RESULTS: usize = 128;                     // messages printed by the decoder
+pub const MAX_RESULTS: usize = 200;                     // messages printed by the decoder
 
 // ==== 8  spectrogram =========================================================
 

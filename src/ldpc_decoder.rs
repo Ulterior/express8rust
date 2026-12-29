@@ -50,6 +50,8 @@ pub struct LdpcDecoder {
     pub learnt: SoftBits,
     /// What the last soft bits promised if no codeword was found and there was a limit, else infinite.
     pub promise: f32,
+    /// The same, but also if a codeword was found and is no message.
+    pub hope: f32,
     /// The fewest checks that failed in a round of belief propagation.
     fewest: u32,
     /// The sums of the soft bits after the first rounds of belief propagation.
@@ -59,17 +61,19 @@ pub struct LdpcDecoder {
 
 impl LdpcDecoder {
     pub fn new() -> Self {
-        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, learnt: [0.0; BIT_PAD], promise: f32::INFINITY, fewest: 0, kept: [[0.0; BIT_PAD]; OSD_MAX_TRIES], osd: Osd::new() }
+        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, learnt: [0.0; BIT_PAD], promise: f32::INFINITY, hope: 0.0, fewest: 0, kept: [[0.0; BIT_PAD]; OSD_MAX_TRIES], osd: Osd::new() }
     }
 
     /// Returns whether a codeword was found. Soft bits are positive for 1.
     pub fn decode(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries) -> bool {
-        self.decode_if(soft, known, tries, f32::NEG_INFINITY)
+        self.decode_if(soft, known, tries, f32::NEG_INFINITY, 0)
     }
 
     /// The same. The ordered-statistics decoding takes most of the time, and is left out if the soft bits promise less than least.
-    pub fn decode_if(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries, least: f32) -> bool {
+    /// All but the first of its attempts need still more. from: leave out this many attempts, which have failed on the same soft bits before.
+    pub fn decode_if(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries, least: f32, from: usize) -> bool {
         self.promise = f32::INFINITY;
+        self.hope = TRACK_LEAST_ROUNDS;
         let sums = if let Tries::Sums(count) = tries { count } else { 0 };
         (self.errors, self.distance) = (0, 0.0);
         if self.belief_propagation(soft, known, sums) {
@@ -78,12 +82,14 @@ impl LdpcDecoder {
         } else {
             let has_limit = tries != Tries::Nothing && least > f32::NEG_INFINITY;
             let promise = if has_limit { information(soft) - self.fewest as f32 } else { f32::INFINITY };
+            if has_limit { self.hope = promise; }
             if promise < least {
                 self.promise = promise;
                 return false;
             }
             if tries == Tries::Received { self.errors = self.osd.run(soft, known, &mut self.word); }
-            for t in 0..sums {
+            let sums = if promise < OSD_LEAST_MORE { sums.min(1) } else { sums };
+            for t in from..sums {
                 if self.errors <= 0 { self.errors = self.osd.run(&self.kept[t], known, &mut self.word); }
             }
             if self.errors <= 0 {

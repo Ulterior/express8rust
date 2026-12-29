@@ -9,8 +9,9 @@
 //! cos^2(pi j/N) = 1/2 + 1/2 cos(2 pi j/N) it is a combination of three window sums (of y, y cos and y sin, y = x c*), and
 //! each comes from sums over blocks of 16 samples as the difference of two running totals.
 //!
-//! The last stage of extra_deep uses a longer window. It follows a changing amplitude less well, but leaves alone what a second
-//! station only a few Hz away adds to it.
+//! The second stage of extra_deep uses a longer window. It follows a changing amplitude less well, but leaves alone what a second
+//! station only a few Hz away adds to it. remove_together, for the last stage, does better: it finds the amplitudes of stations that
+//! overlap together.
 
 use std::f64::consts::PI;
 use std::sync::LazyLock;
@@ -28,6 +29,8 @@ use crate::workers::Workers;
 const SYMBOL_BLOCKS: usize = SYMBOL_SAMPLES/SUB_BLOCK;
 const PHASE_BLOCKS: usize = SYMBOL_SAMPLES/PHASE_BLOCK;
 const RAMP: usize = SYMBOL_SAMPLES/RAMP_FRACTION;
+/// Samples per task.
+const TASK: usize = SYMBOL_TASK*SYMBOL_SAMPLES;
 
 /// Real and imaginary sums over a block: of y, y cos and y sin.
 type Sums = [f32; 6];
@@ -221,21 +224,7 @@ impl Subtractor {
     pub fn remove(&mut self, workers: &Workers, audio: &mut [f32], signal: &Signal, refine: bool, fix: bool, known: Option<i32>, is_long: bool)
         -> Option<i32> {
         let filter: &Filter = if is_long { &LONG } else { &NORMAL };
-        const TASK: usize = SYMBOL_TASK*SYMBOL_SAMPLES;
-        let speed = TWO_PI*signal.freq as f64/SAMPLE_RATE as f64;
-        let mut phase = 0.0;
-        let phases: [f64; SYMBOLS] = std::array::from_fn(|s| {
-            let now = phase;
-            phase = (phase + speed*SYMBOL_SAMPLES as f64 + pulses(neighbours(&signal.tones, s), PHASE_BLOCKS))%TWO_PI;
-            now
-        });
-        let tasks = self.re.chunks_mut(TASK).zip(self.im.chunks_mut(TASK)).enumerate().collect();
-        workers.run(tasks, |(t, (re, im)): (usize, (&mut [f32], &mut [f32])), _| {
-            for (k, (re, im)) in re.chunks_mut(SYMBOL_SAMPLES).zip(im.chunks_mut(SYMBOL_SAMPLES)).enumerate() {
-                let s = t*SYMBOL_TASK + k;
-                make_phasor(re, im, s, phases[s], speed, neighbours(&signal.tones, s));
-            }
-        });
+        self.make_phasor(workers, signal);
         let (re, im) = (&self.re, &self.im);
 
         let mut start = known.unwrap_or_else(|| start_of(signal, 0));
@@ -256,11 +245,229 @@ impl Subtractor {
             sum_blocks(filter, &x[t*TASK..], &re[t*TASK..], &im[t*TASK..], sums);
         });
         self.estimate.amplitude(filter);
-        let estimate = &self.estimate;
-        workers.run(audio[at_signal(start)].chunks_mut(TASK).enumerate().collect(), |(t, x), _| {
-            estimate.remove(x, t*TASK, start, re, im);
-        });
+        self.apply(workers, audio, start);
         Some(start)
+    }
+
+    /// The phasor of a signal, into re and im.
+    fn make_phasor(&mut self, workers: &Workers, signal: &Signal) {
+        let turns = Turns::new(signal);
+        let tasks = self.re.chunks_mut(TASK).zip(self.im.chunks_mut(TASK)).enumerate().collect();
+        workers.run(tasks, |(t, (re, im)): (usize, (&mut [f32], &mut [f32])), _| {
+            for (k, (re, im)) in re.chunks_mut(SYMBOL_SAMPLES).zip(im.chunks_mut(SYMBOL_SAMPLES)).enumerate() {
+                turns.make_phasor(re, im, t*SYMBOL_TASK + k);
+            }
+        });
+    }
+
+    /// Subtracts the signal with the amplitude in estimate and the phasor in re and im.
+    fn apply(&self, workers: &Workers, audio: &mut [f32], start: i32) {
+        workers.run(audio[at_signal(start)].chunks_mut(TASK).enumerate().collect(), |(t, x), _| {
+            self.estimate.remove(x, t*TASK, start, &self.re, &self.im);
+        });
+    }
+
+    /// Removes all signals from the audio, which has all of them. starts: as remove has found them; a signal without one is left out.
+    ///
+    /// With F the low-pass filter, F(x c_k*) is the amplitude a_k of signal k, but where signal l overlaps it that also has the share
+    /// a_l F(c_l c_k*) of the other one, which is known but for a_l:
+    ///
+    /// ```text
+    /// F(x c_k*) = a_k + sum over l of a_l G_kl,     G_kl = F(c_l c_k*)
+    /// ```
+    ///
+    /// At every point of time these are as many equations as unknown amplitudes. They are solved in rounds: each amplitude from the newest
+    /// values of the others (Gauss-Seidel). G is smooth and the phases of the signals differ slowly, so for G one sample of c in
+    /// each block is enough, and one point in TOGETHER_STEP samples.
+    pub fn remove_together(&mut self, workers: &Workers, audio: &mut [f32], signals: &[Signal], starts: &[Option<i32>]) {
+        let list: Vec<(&Signal, i32)> = signals.iter().zip(starts).filter_map(|(signal, start)| start.map(|start| (signal, start))).collect();
+        let is_near = |k: usize, l: usize| k != l && (list[k].0.freq - list[l].0.freq).abs() < TOGETHER_NEAR;
+        let every = 0..list.len();
+        let recording: &[f32] = audio;
+        let mut stations = workers.run(every.clone().collect(), |k: usize, _| {
+            Station::measure(recording, list[k].0, list[k].1, every.clone().any(|l| is_near(k, l)))
+        });
+        let pairs: Vec<(usize, usize)> = every.clone().flat_map(|k| (k + 1..list.len()).filter(move |l| is_near(k, *l)).map(move |l| (k, l))).collect();
+        let shares = workers.run(pairs.clone(), |(k, l), _| stations[k].share_of(&stations[l]));
+        // for each station: the others that overlap it, their share, and its sign, as G_lk is the conjugate of G_kl
+        let mut others: Vec<Vec<(usize, usize, f32)>> = vec![Vec::new(); list.len()];
+        for (p, (k, l)) in pairs.iter().enumerate() {
+            others[*k].push((*l, p, 1.0));
+            others[*l].push((*k, p, -1.0));
+        }
+        let solved = workers.run((0..POINTS.div_ceil(TOGETHER_TASK)).collect(), |t: usize, _| solve(t*TOGETHER_TASK, &stations, &shares, &others));
+        for (k, station) in stations.iter_mut().enumerate() {
+            if !others[k].is_empty() {
+                let change = |p: usize| {                     // what the others have changed
+                    let ([re, im], q) = (&solved[p/TOGETHER_TASK][k], p%TOGETHER_TASK);
+                    (re[q] - station.at_points[0][p], im[q] - station.at_points[1][p])
+                };
+                for q in 0..=SUB_BLOCKS {
+                    let t = station.start + (q*SUB_BLOCK) as i32;
+                    if !(0..SLOT_SAMPLES as i32).contains(&t) { continue; }
+                    let (p, v) = (t as usize/TOGETHER_STEP, (t as usize%TOGETHER_STEP) as f32/TOGETHER_STEP as f32);
+                    let ((r0, i0), (r1, i1)) = (change(p), change(p + 1));
+                    station.re[q] += r0 + v*(r1 - r0);
+                    station.im[q] += i0 + v*(i1 - i0);
+                }
+            }
+            self.make_phasor(workers, list[k].0);
+            std::mem::swap(&mut self.estimate.re, &mut station.re);
+            std::mem::swap(&mut self.estimate.im, &mut station.im);
+            self.apply(workers, audio, station.start);
+        }
+    }
+}
+
+// ---- all signals at once -------------------------------------------------------------------
+
+const SLOT_BLOCKS: usize = SLOT_SAMPLES/SUB_BLOCK;
+const POINT_BLOCKS: usize = TOGETHER_STEP/SUB_BLOCK;
+const POINTS: usize = SLOT_SAMPLES/TOGETHER_STEP + 2;
+
+/// One of the signals that are removed together.
+struct Station {
+    start: i32,
+    /// Its amplitude at its own block edges.
+    re: Vec<f32>,
+    im: Vec<f32>,
+    /// If it overlaps another one: one sample of c for each block of the recording, ...
+    c: [Vec<f32>; 2],
+    /// ... the blocks it is in, ...
+    blocks: std::ops::Range<usize>,
+    /// ... and at the points: 1/F(|c|^2), or 0 where the signal is not, and the amplitude.
+    share: Vec<f32>,
+    at_points: [Vec<f32>; 2],
+}
+
+impl Station {
+    fn measure(audio: &[f32], signal: &Signal, start: i32, overlaps: bool) -> Self {
+        let (turns, x) = (Turns::new(signal), &audio[at_signal(start)]);
+        let (mut re, mut im, mut estimate) = ([0.0; SYMBOL_SAMPLES], [0.0; SYMBOL_SAMPLES], Estimate::new());
+        let block_of = |sample: i32| (sample - SUB_BLOCK as i32/2 + SUB_BLOCK as i32 - 1).div_euclid(SUB_BLOCK as i32).clamp(0, SLOT_BLOCKS as i32) as usize;
+        let blocks = block_of(start)..block_of(start + SIGNAL_SAMPLES as i32);
+        let none = || if overlaps { vec![0.0; SLOT_BLOCKS] } else { Vec::new() };
+        let mut c = [none(), none()];
+        for (s, sums) in estimate.sums.chunks_mut(SYMBOL_BLOCKS).enumerate() {
+            turns.make_phasor(&mut re, &mut im, s);
+            sum_blocks(&NORMAL, &x[s*SYMBOL_SAMPLES..(s + 1)*SYMBOL_SAMPLES], &re, &im, sums);
+            if !overlaps { continue; }
+            // the samples that are in the middle of a block of the recording
+            let first = start + (s*SYMBOL_SAMPLES) as i32;
+            for b in blocks.start.max(block_of(first))..blocks.end.min(block_of(first + SYMBOL_SAMPLES as i32)) {
+                let i = ((b*SUB_BLOCK + SUB_BLOCK/2) as i32 - first) as usize;
+                (c[0][b], c[1][b]) = (re[i], im[i]);
+            }
+        }
+        estimate.amplitude(&NORMAL);
+        let mut station = Self { start, re: estimate.re, im: estimate.im, c, blocks, share: Vec::new(), at_points: [Vec::new(), Vec::new()] };
+        if !overlaps { return station; }
+        let [filled, _] = station.share_of(&station);
+        station.share = vec![0.0; POINTS];
+        station.at_points = [vec![0.0; POINTS], vec![0.0; POINTS]];
+        for (p, filled) in filled.iter().enumerate() {
+            let u = ((p*TOGETHER_STEP) as i32 - start) as f32/SUB_BLOCK as f32;
+            let q = u.floor();
+            if q < 0.0 || q >= SUB_BLOCKS as f32 || *filled <= TOGETHER_LEAST { continue; }
+            let (v, q) = (u - q, q as usize);
+            station.share[p] = 1.0/filled;
+            for (at, a) in station.at_points.iter_mut().zip([&station.re, &station.im]) { at[p] = a[q] + v*(a[q + 1] - a[q]); }
+        }
+        station
+    }
+
+    /// F(c_l c_k*) at the points for this station k and another one l.
+    fn share_of(&self, other: &Self) -> [Vec<f32>; 2] {
+        let from = self.blocks.start.max(other.blocks.start);
+        let to = self.blocks.end.min(other.blocks.end).max(from);
+        let y: Vec<(f64, f64)> = (from..to).map(|b| {
+            let (kr, ki, lr, li) = (self.c[0][b], self.c[1][b], other.c[0][b], other.c[1][b]);
+            ((lr*kr + li*ki) as f64, (li*kr - lr*ki) as f64)
+        }).collect();
+        window_sums(&y, from)
+    }
+}
+
+/// F(y) at the points from its samples in the middle of the blocks of the recording, the first one in block from. In the others it is 0.
+fn window_sums(y: &[(f64, f64)], from: usize) -> [Vec<f32>; 2] {
+    let (filter, to) = (&*NORMAL, from + y.len());
+    let (blocks, half) = (filter.blocks, filter.blocks/2);
+    let (half_sin, half_cos) = (PI/blocks as f64).sin_cos();  // from the edge of a block to its middle
+    let (mut re, mut im) = (Vec::with_capacity(POINTS), Vec::with_capacity(POINTS));
+    let (mut w, mut low, mut high) = ([0.0; 6], from, from);  // sums of y, y cos and y sin over the blocks low ... high - 1
+    let turned = |b: usize| {
+        let ((r, i), c, s) = (y[b - from], filter.turn_cos[b%blocks], filter.turn_sin[b%blocks]);
+        [r, i, r*c, i*c, r*s, i*s]
+    };
+    for at in (0..POINTS).map(|p| p*POINT_BLOCKS) {
+        let (start, end) = (at.saturating_sub(half).max(from), (at + half).min(to));
+        while high < end {
+            for (w, v) in w.iter_mut().zip(turned(high)) { *w += v; }
+            high += 1;
+        }
+        while low < start && low < high {
+            for (w, v) in w.iter_mut().zip(turned(low)) { *w -= v; }
+            low += 1;
+        }
+        if low >= high { w = [0.0; 6]; }
+        let (c, s) = (filter.turn_cos[at%blocks], filter.turn_sin[at%blocks]);
+        let (cos, sin) = (c*half_cos + s*half_sin, s*half_cos - c*half_sin);
+        re.push(((w[0] + w[2]*cos + w[4]*sin)/blocks as f64) as f32);
+        im.push(((w[1] + w[3]*cos + w[5]*sin)/blocks as f64) as f32);
+    }
+    [re, im]
+}
+
+/// The amplitudes of the stations that overlap, real and imaginary parts, at the points from ... from + TOGETHER_TASK - 1.
+fn solve(from: usize, stations: &[Station], shares: &[[Vec<f32>; 2]], others: &[Vec<(usize, usize, f32)>]) -> Vec<[[f32; TOGETHER_TASK]; 2]> {
+    let mut z = vec![[[0.0; TOGETHER_TASK]; 2]; stations.len()];
+    let part = |v: &[f32]| -> [f32; TOGETHER_TASK] { std::array::from_fn(|i| v.get(from + i).copied().unwrap_or(0.0)) };
+    let shares: Vec<_> = shares.iter().map(|[re, im]| (part(re), part(im))).collect();
+    let equations: Vec<_> = stations.iter().zip(others).enumerate().filter(|(_, (_, others))| !others.is_empty())
+        .map(|(k, (station, others))| (k, others, part(&station.share), part(&station.at_points[0]), part(&station.at_points[1]))).collect();
+    for _ in 0..TOGETHER_ROUNDS {
+        for (k, others, share, mr, mi) in &equations {
+            let (mut r, mut i) = ([0.0; TOGETHER_TASK], [0.0; TOGETHER_TASK]);
+            for (other, pair, sign) in *others {
+                let ((gr, gi), [zr, zi]) = (&shares[*pair], &z[*other]);
+                for p in 0..TOGETHER_TASK {
+                    let q = sign*gi[p];
+                    r[p] += gr[p]*zr[p] - q*zi[p];
+                    i[p] += gr[p]*zi[p] + q*zr[p];
+                }
+            }
+            let [zr, zi] = &mut z[*k];
+            for p in 0..TOGETHER_TASK {
+                zr[p] = (mr[p] - share[p]*r[p])/(1.0 + TOGETHER_DAMP);
+                zi[p] = (mi[p] - share[p]*i[p])/(1.0 + TOGETHER_DAMP);
+            }
+        }
+    }
+    z
+}
+
+/// The phase of a signal.
+struct Turns<'a> {
+    signal: &'a Signal,
+    speed: f64,
+    /// At the start of each symbol.
+    phases: [f64; SYMBOLS],
+}
+
+impl<'a> Turns<'a> {
+    fn new(signal: &'a Signal) -> Self {
+        let speed = TWO_PI*signal.freq as f64/SAMPLE_RATE as f64;
+        let mut phase = 0.0;
+        let phases = std::array::from_fn(|s| {
+            let now = phase;
+            phase = (phase + speed*SYMBOL_SAMPLES as f64 + pulses(neighbours(&signal.tones, s), PHASE_BLOCKS))%TWO_PI;
+            now
+        });
+        Self { signal, speed, phases }
+    }
+    /// The phasor of symbol s.
+    fn make_phasor(&self, re: &mut [f32], im: &mut [f32], s: usize) {
+        make_phasor(re, im, s, self.phases[s], self.speed, neighbours(&self.signal.tones, s));
     }
 }
 

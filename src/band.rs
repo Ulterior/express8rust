@@ -4,7 +4,8 @@
 //! Between passes only the signals just decoded are subtracted. Most candidates are far from them in frequency, so the next
 //! pass would demodulate the same data and fail in the same way. For every pass the energy of the change in each 1 Hz block
 //! of the spectrum is kept. A candidate that failed is skipped if the changes since then, within the band it is demodulated
-//! from, add up to less than 1e-8 of that band's energy (-80 dB).
+//! from, add up to less than 1e-8 of that band's energy (-80 dB). Beyond depth 2 every stage subtracts all signals anew and in another
+//! way, which changes every band a little, so there the limit is higher.
 
 use rustfft::num_complex::Complex32;
 
@@ -29,6 +30,8 @@ struct Attempt {
 }
 
 pub struct Band {
+    /// The limit of this stage, see REUSE_CHANGE.
+    pub reuse: f64,
     fft: Transform,
     z: Vec<Complex32>,
     /// Real and imaginary parts, of this pass and of the one before.
@@ -51,6 +54,7 @@ impl Band {
     pub fn new() -> Self {
         let spectrum = || (vec![0.0; BAND_MAX_BIN], vec![0.0; BAND_MAX_BIN]);
         Self {
+            reuse: REUSE_CHANGE,
             fft: Transform::forward(BAND_FFT/2),
             z: vec![ZERO; BAND_FFT/2 + 1],
             spectra: [spectrum(), spectrum()],
@@ -123,7 +127,7 @@ impl Band {
             if a.failure != Failure::Sync && (apriori || a.method != method) { return false; }
             // amplitudes add up at worst
             let moved: f64 = self.changes[a.pass + 1..].iter().map(|change| (change[to] - change[from]).sqrt()).sum();
-            moved*moved <= REUSE_CHANGE*(self.energy[to] - self.energy[from])
+            moved*moved <= self.reuse*(self.energy[to] - self.energy[from])
         })
     }
 

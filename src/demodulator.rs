@@ -27,6 +27,15 @@ pub struct Signal {
     pub errors: i32,
     pub distance: f32,
     pub apriori: i32,
+    /// Only the methods that came last have found it, see Decoder. This is how it would have failed without them.
+    pub extra: Option<Failure>,
+}
+
+/// Power of the noise in a bin of the sync search: for the SNR, and the lowest it may be.
+#[derive(Clone, Copy)]
+pub struct Noise {
+    pub printed: f32,
+    pub least: f32,
 }
 
 /// A message that is partly known.
@@ -68,6 +77,12 @@ pub struct Demodulator {
     amplitude: tracker::Amplitude,
     /// Soft bits: from 1, 2 and 3 symbols, and ratios.
     soft: [SoftBits; LLR_SETS],
+    /// A signal that only the lower noise level lets through. What else there is to try may find a better one.
+    kept: Option<Signal>,
+    /// The attempts of the error correction that have failed on the same data in an earlier pass.
+    failed: usize,
+    /// What the soft bits of the tracker promised in the first round.
+    hope: f32,
 }
 
 impl Demodulator {
@@ -82,12 +97,17 @@ impl Demodulator {
             power: [[0.0; TONES]; SYMBOLS],
             amplitude: [(all(0.0), all(0.0)); SYMBOLS],
             soft: [[0.0; BIT_PAD]; LLR_SETS],
+            kept: None,
+            failed: 0,
+            hope: 0.0,
         }
     }
 
-    /// Returns the signal, or why there is none. noise: its power in a bin of the sync search
-    pub fn decode(&mut self, candidate: &Candidate, noise: f32, context: &Context) -> Result<Signal, Failure> {
+    /// Returns the signal, or why there is none. again: the tracker of depth 2 has failed with it on the same data
+    pub fn decode(&mut self, candidate: &Candidate, noise: Noise, again: bool, context: &Context) -> Result<Signal, Failure> {
         const MIDDLE: usize = FREQ_OFFSETS/2;
+        self.kept = None;
+        self.failed = if again { TRACK_OSD_TRIES } else { 0 };
         let mut freq = candidate.freq;
         self.downsample(context.band, freq);
         // time within +-50 ms, then frequency within +-2.5 Hz
@@ -123,7 +143,8 @@ impl Demodulator {
         let known = context.apriori.iter().filter(|apriori| apriori.kind < AP_BOTH_CALLS || away <= AP_WIDTH);
         let place = Place { freq, start, good, sync: candidate.sync, noise, is_second: false };
         let signal = if context.extra_deep { self.track(&place, context, known, away <= QSO_NEAR)? } else { self.correct(&place, context, known)? };
-        signal.ok_or(if context.apriori.is_empty() { Failure::Decode } else { Failure::TryAgain })
+        let failure = if context.apriori.is_empty() { Failure::Decode } else { Failure::TryAgain };
+        signal.or_else(|| self.kept.take().map(|signal| Signal { extra: Some(failure), ..signal })).ok_or(failure)
     }
 
     /// Error correction with one set of soft bits after the other.
@@ -154,10 +175,10 @@ impl Demodulator {
 
         if is_signal {
             // Soft bits from 1 symbol are enough for strong signals. After those of the tracker the rest finds few more, so depth 2
-            // leaves it out.
-            if self.ldpc.decode(&self.soft[0], &NOTHING_KNOWN, tries) && let Some(signal) = self.accept(place, context, None)? { return Ok(Some(signal)); }
-            if self.decode_tracked(&mut tracked, tries) && let Some(signal) = self.accept(place, context, None)? { return Ok(Some(signal)); }
-            for set in (1..LLR_SETS).filter(|_| is_deep) {
+            // leaves it out, and depth 3 only tries it if the tracker's promise much.
+            if self.ldpc.decode(&self.soft[0], &NOTHING_KNOWN, Tries::Nothing) && let Some(signal) = self.accept(place, context, None)? { return Ok(Some(signal)); }
+            if self.decode_tracked(&mut tracked, tries, self.failed) && let Some(signal) = self.accept(place, context, None)? { return Ok(Some(signal)); }
+            for set in if is_deep && self.hope >= TRACK_LEAST_OTHERS { 1..LLR_SETS } else { 0..0 } {
                 if self.ldpc.decode(&self.soft[set], &NOTHING_KNOWN, tries) && let Some(signal) = self.accept(place, context, None)? { return Ok(Some(signal)); }
             }
         }
@@ -172,18 +193,26 @@ impl Demodulator {
                 && let Some(signal) = self.accept(place, context, Some(apriori))? { return Ok(Some(signal)); }
         }
         // the tracker has told that there is a signal
-        Ok(if is_signal { self.try_with_interference(place, context).or_else(|| self.second_try(place, context)) } else { None })
+        if !is_signal { return Ok(None); }
+        let (even, uneven) = ([1.0; TONES], tracker::uneven_noise(&self.power));
+        let first = (self.power, self.amplitude);
+        let found = self.try_with_interference(place, context, &[(even, true), (uneven, false)]).or_else(|| self.second_try(place, context));
+        if found.is_none() && self.kept.is_none() {
+            (self.power, self.amplitude) = first;             // as it was before the second tries
+            if let Some(signal) = self.try_with_interference(place, context, &[(uneven, true)]) { self.kept = Some(signal); }
+        }
+        Ok(found)
     }
 
-    /// A signal is there, but it did not decode. Try again as if other stations were in the way: first with single tones that are
-    /// hit by them, then with different noise in each tone.
-    fn try_with_interference(&mut self, place: &Place, context: &Context) -> Option<Signal> {
+    /// A signal is there, but it did not decode. Try again as if other stations were in the way: with this much noise in
+    /// each tone, and maybe with single tones that are hit by them.
+    fn try_with_interference(&mut self, place: &Place, context: &Context, ways: &[([f32; TONES], bool)]) -> Option<Signal> {
         let same = Place { is_second: true, ..*place };
-        for (uneven, hit) in [([1.0; TONES], true), (tracker::uneven_noise(&self.power), false)] {
+        for (uneven, hit) in ways {
             let (tracker, mut tracked) = (made(&mut self.tracker), [0.0; BIT_PAD]);
-            tracker.prepare_for(&self.power, &self.amplitude, None, &uneven, hit);
-            if tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL && self.decode_tracked(&mut tracked, tracker_tries(context.depth))
-                && let Ok(Some(signal)) = self.accept(&same, context, None) { return Some(signal); }
+            tracker.prepare_for(&self.power, &self.amplitude, None, uneven, *hit);
+            if tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL && self.decode_tracked(&mut tracked, tracker_tries(context.depth), self.failed)
+                && let Some(signal) = self.accept_or_keep(&same, context) { return Some(signal); }
         }
         None
     }
@@ -194,7 +223,7 @@ impl Demodulator {
         let steps: &[(i32, i32)] = if context.extra_deep { &TRACK_TRY_STEPS } else { &SECOND_TRY_STEPS };
         let count = if context.depth == DEPTH_DEEP { steps.len() } else if context.extra_deep { TRACK_TRIES } else { SECOND_TRIES };
         let mut shift = 0;                                    // of the band that is in re and im
-        for &(time, frequency) in &steps[..count] {
+        for (i, &(time, frequency)) in steps[..count].iter().enumerate() {
             let (freq, start) = (place.freq + frequency as f32*SECOND_TRY_HZ, place.start + time);
             if frequency != shift { self.downsample(context.band, freq); }
             shift = frequency;
@@ -202,21 +231,28 @@ impl Demodulator {
             if good <= SYNC_REJECT { continue; }
             self.data_symbols(start);
             let beside = Place { freq, start, good, is_second: true, ..*place };
-            // one that is too weak to be believed does not end the search here
             if context.extra_deep {
                 let (tracker, mut tracked) = (made(&mut self.tracker), [0.0; BIT_PAD]);
                 tracker.prepare(&self.power, &self.amplitude, None);
-                if tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL && self.decode_tracked(&mut tracked, tracker_tries(context.depth))
-                    && let Ok(Some(signal)) = self.accept(&beside, context, None) { return Some(signal); }
+                if tracker.track(Known::Nothing, &mut tracked) >= TRACK_ALL && self.decode_tracked(&mut tracked, tracker_tries(context.depth), if i < TRACK_TRIES { self.failed } else { 0 })
+                    && let Some(signal) = self.accept_or_keep(&beside, context) { return Some(signal); }
             } else {
                 self.soft_bits();
                 // a small change of frequency only matters over 2 or 3 symbols
                 for set in if shift == 0 { 0..LLR_SETS } else { 1..3 } {
                     if self.ldpc.decode(&self.soft[set], &NOTHING_KNOWN, Tries::Received)
-                        && let Ok(Some(signal)) = self.accept(&beside, context, None) { return Some(signal); }
+                        && let Some(signal) = self.accept_or_keep(&beside, context) { return Some(signal); }
                 }
             }
         }
+        None
+    }
+
+    /// The same for the second tries, where one that is too weak to be believed does not end the search.
+    fn accept_or_keep(&mut self, place: &Place, context: &Context) -> Option<Signal> {
+        let signal = self.accept(place, context, None).ok()??;
+        if signal.extra.is_none() { return Some(signal); }
+        self.kept.get_or_insert(signal);
         None
     }
 
@@ -234,23 +270,27 @@ impl Demodulator {
             else { (TRACK_CHECK_ERRORS, TRACK_CHECK_SLACK, TRACK_CHECK_SHARE) };
         let known = apriori.map_or(&NOTHING_KNOWN, |apriori| &apriori.known);
         if is_strict && errors > most_errors && !self.is_believable(&tones, known, slack, share) { return Ok(None); }
-        let snr = self.snr(&tones, place.noise);
-        if place.good <= SYNC_WEAK && snr < SNR_MIN { return Err(Failure::TryAgain); }
+        let snr = self.snr(&tones, place.noise.printed);
+        let is_weak = place.good <= SYNC_WEAK && snr < SNR_MIN;
+        if is_weak && self.snr(&tones, place.noise.least) < SNR_MIN { return Err(Failure::TryAgain); }
+        let extra = is_weak.then_some(Failure::TryAgain);
         let time = (place.start - 1) as f32*(1.0/DOWN_RATE as f32);
         let kind = apriori.map_or(0, |apriori| apriori.kind);
-        Ok(Some(Signal { message, tones, freq: place.freq, time, snr: snr.max(SNR_MIN), sync: place.sync, errors, distance: self.ldpc.distance, apriori: kind }))
+        Ok(Some(Signal { message, tones, freq: place.freq, time, snr: snr.max(SNR_MIN), sync: place.sync, errors, distance: self.ldpc.distance, apriori: kind, extra }))
     }
 
     /// Error correction of the soft bits of the tracker. If it fails, what it has learnt about the bits helps the tracker to tell
-    /// the tones apart, and it tries again, unless the soft bits are hopeless.
-    fn decode_tracked(&mut self, soft: &mut SoftBits, tries: Tries) -> bool {
+    /// the tones apart, and it tries again, unless the soft bits are hopeless. failed: see LdpcDecoder::decode_if
+    fn decode_tracked(&mut self, soft: &mut SoftBits, tries: Tries, failed: usize) -> bool {
         let (tracker, ldpc) = (made(&mut self.tracker), &mut self.ldpc);
-        if ldpc.decode_if(soft, &NOTHING_KNOWN, tries, TRACK_LEAST_FIRST) { return true; }
+        let is_found = ldpc.decode_if(soft, &NOTHING_KNOWN, tries, TRACK_LEAST_FIRST, failed);
+        self.hope = ldpc.hope;
+        if is_found { return true; }
         if ldpc.promise < TRACK_LEAST_ROUNDS { return false; }
         (1..=TRACK_ROUNDS).any(|round| {
             let prior = std::array::from_fn(|i| (TRACK_FEEDBACK*(ldpc.learnt[i] - soft[i])).clamp(-TRACK_FEEDBACK_MAX, TRACK_FEEDBACK_MAX));
             tracker.track(Known::Bits(&prior), soft);
-            ldpc.decode_if(soft, &NOTHING_KNOWN, if round == TRACK_ROUNDS { tries } else { Tries::Nothing }, TRACK_LEAST_LAST)
+            ldpc.decode_if(soft, &NOTHING_KNOWN, if round == TRACK_ROUNDS { tries } else { Tries::Nothing }, TRACK_LEAST_LAST, failed)
         })
     }
 
@@ -420,7 +460,7 @@ struct Place {
     good: usize,
     /// Strength of the candidate in the search, and power of the noise there.
     sync: f32,
-    noise: f32,
+    noise: Noise,
     /// Is this a second try?
     is_second: bool,
 }

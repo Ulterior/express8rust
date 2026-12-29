@@ -62,6 +62,8 @@ pub struct Search {
     high: usize,
     /// The noise level in dB of each bin, from the last call of run. Bin k is at k - 1.
     pub noise: Vec<f32>,
+    /// The same by another way, see baseline::fit.
+    pub noise_in_parts: Vec<f32>,
 }
 
 fn to_bin(hz: f32) -> usize {
@@ -90,6 +92,7 @@ impl Search {
             low: 0,
             high: 0,
             noise: vec![0.0; SPEC_BINS],
+            noise_in_parts: vec![0.0; SPEC_BINS],
         }
     }
 
@@ -127,7 +130,9 @@ impl Search {
         let (first, others) = self.base_sums.split_at_mut(1);
         for sum in others { for (a, b) in first[0].iter_mut().zip(sum) { *a += *b; } }
         self.noise.fill(0.0);
-        baseline::fit(&mut first[0][low - 1..self.high], &mut self.noise[low - 1..self.high]);
+        self.noise_in_parts.fill(0.0);
+        let band = low - 1..self.high;
+        baseline::fit(&mut first[0][band.clone()], &mut self.noise[band.clone()], &mut self.noise_in_parts[band]);
         Some(self.candidates(threshold, qso_freq))
     }
 
