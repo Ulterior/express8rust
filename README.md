@@ -65,7 +65,7 @@ That found 10 to 16 more messages in the 54 test recordings and lost none.
 | [express8c](https://github.com/Ulterior/express8c) (C) | 15 ms | 34 ms | 75 ms | 9 ms | 20 ms | 44 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 114 ms | 240 ms | 504 ms | 94 ms | 214 ms | 402 ms |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 45 ms | 96 ms | 175 ms | 25 ms | 54 ms | 99 ms |
-| [express8java](https://github.com/Ulterior/express8java) (Java 25, vector instructions) | 57 ms | 115 ms | 206 ms | 32 ms | 66 ms | 128 ms |
+| [express8java](https://github.com/Ulterior/express8java) (Java 25, vector instructions) | 35 ms | 79 ms | 153 ms | 19 ms | 45 ms | 93 ms |
 | [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 19 ms | 43 ms | 91 ms | 11 ms | 26 ms | 53 ms |
 
 ST is 1 thread and MT4 is 4 threads, which share the 2 cores here. The times are averages per 15-second recording over the
@@ -81,7 +81,7 @@ With `--extra-deep` all of them find 491 at depth 2 and 503 at depth 3 since ver
 | [express8c](https://github.com/Ulterior/express8c) (C) | 126 ms | 207 ms | 74 ms | 117 ms |
 | [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 820 ms | 1255 ms | 640 ms | 915 ms |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 284 ms | 423 ms | 160 ms | 232 ms |
-| [express8java](https://github.com/Ulterior/express8java) (Java 25, vector instructions) | 327 ms | 488 ms | 192 ms | 292 ms |
+| [express8java](https://github.com/Ulterior/express8java) (Java 25, vector instructions) | 264 ms | 403 ms | 151 ms | 235 ms |
 | [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 160 ms | 254 ms | 94 ms | 146 ms |
 
 It is a translation of [express8c](https://github.com/Ulterior/express8c), the C version. On the 54 test
