@@ -283,6 +283,7 @@ impl Demodulator {
     /// the tones apart, and it tries again, unless the soft bits are hopeless. failed: see LdpcDecoder::decode_if
     fn decode_tracked(&mut self, soft: &mut SoftBits, tries: Tries, failed: usize) -> bool {
         let (tracker, ldpc) = (made(&mut self.tracker), &mut self.ldpc);
+        ldpc.learnt = [0.0; BIT_PAD];                         // belief propagation can end before it is written
         let is_found = ldpc.decode_if(soft, &NOTHING_KNOWN, tries, TRACK_LEAST_FIRST, failed);
         self.hope = ldpc.hope;
         if is_found { return true; }
