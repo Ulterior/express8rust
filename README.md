@@ -61,7 +61,7 @@ versions 1.4.4 and 1.4.0, find 502:
 | Project | Depth 2 ST | Depth 3 ST | Depth 2 MT4 | Depth 3 MT4 |
 |---|---|---|---|---|
 | [express8c](https://github.com/Ulterior/express8c) (C) | 112 ms | 203 ms | 66 ms | 115 ms |
-| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 841 ms | 1505 ms | 625 ms | 1002 ms |
+| [express8js](https://github.com/Ulterior/express8js) (JavaScript, Node.js 22) | 762 ms | 1307 ms | 574 ms | 879 ms |
 | [express8net](https://github.com/Ulterior/express8net) (C#, .NET 10) | 313 ms | 458 ms | 176 ms | 253 ms |
 | [express8java](https://github.com/Ulterior/express8java) (Java 21) | 577 ms | 914 ms | 319 ms | 476 ms |
 | [express8rust](https://github.com/Ulterior/express8rust) (Rust) | 174 ms | 283 ms | 102 ms | 160 ms |
