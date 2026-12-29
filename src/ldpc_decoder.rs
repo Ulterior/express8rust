@@ -1,6 +1,8 @@
 // Part of express8rust. License: GPL-3.0-only, see LICENSE; credits and additional terms: see NOTICE.
 //! Finds the codeword for a set of soft bits: belief propagation first, then ordered-statistics decoding.
 
+use std::sync::LazyLock;
+
 use crate::constants::*;
 use crate::ldpc_code::{COLUMNS, is_valid};
 use crate::ranking;
@@ -21,6 +23,22 @@ pub enum Tries {
     Sums(usize),
 }
 
+/// The information in a soft bit, in bits, by its size: 1 if it is certain, 0 if it may be anything.
+static INFORMATION: LazyLock<[f32; INFORMATION_SIZE + 1]> = LazyLock::new(|| std::array::from_fn(|i| {
+    let wrong = 1.0/(1.0 + (i as f64/INFORMATION_STEPS as f64).exp());
+    (1.0 + wrong*wrong.log2() + (1.0 - wrong)*(1.0 - wrong).log2()) as f32
+}));
+
+fn information(soft: &SoftBits) -> f32 {
+    let table = &*INFORMATION;
+    soft[..LDPC_N].iter().map(|v| {
+        let at = v.abs()*INFORMATION_STEPS as f32;
+        if at >= INFORMATION_SIZE as f32 { return 1.0; }
+        let k = at as usize;
+        table[k] + (at - k as f32)*(table[k + 1] - table[k])
+    }).sum()
+}
+
 /// Working memory. An object is for one thread.
 pub struct LdpcDecoder {
     /// The codeword found, one byte per bit.
@@ -30,6 +48,10 @@ pub struct LdpcDecoder {
     pub distance: f32,
     /// The soft bits of round BP_LEARNT of belief propagation, if it got that far.
     pub learnt: SoftBits,
+    /// What the last soft bits promised if no codeword was found and there was a limit, else infinite.
+    pub promise: f32,
+    /// The fewest checks that failed in a round of belief propagation.
+    fewest: u32,
     /// The sums of the soft bits after the first rounds of belief propagation.
     kept: [SoftBits; OSD_MAX_TRIES],
     osd: Osd,
@@ -37,22 +59,37 @@ pub struct LdpcDecoder {
 
 impl LdpcDecoder {
     pub fn new() -> Self {
-        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, learnt: [0.0; BIT_PAD], kept: [[0.0; BIT_PAD]; OSD_MAX_TRIES], osd: Osd::new() }
+        Self { word: [0; LDPC_N], errors: 0, distance: 0.0, learnt: [0.0; BIT_PAD], promise: f32::INFINITY, fewest: 0, kept: [[0.0; BIT_PAD]; OSD_MAX_TRIES], osd: Osd::new() }
     }
 
     /// Returns whether a codeword was found. Soft bits are positive for 1.
     pub fn decode(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries) -> bool {
+        self.decode_if(soft, known, tries, f32::NEG_INFINITY)
+    }
+
+    /// The same. The ordered-statistics decoding takes most of the time, and is left out if the soft bits promise less than least.
+    pub fn decode_if(&mut self, soft: &SoftBits, known: &KnownBits, tries: Tries, least: f32) -> bool {
+        self.promise = f32::INFINITY;
         let sums = if let Tries::Sums(count) = tries { count } else { 0 };
         (self.errors, self.distance) = (0, 0.0);
         if self.belief_propagation(soft, known, sums) {
             let wrong = |(bit, soft): (&u8, &f32)| if *bit != 0 { *soft < 0.0 } else { *soft > 0.0 };
             self.errors = self.word.iter().zip(soft).filter(|pair| wrong(*pair)).count() as i32;
         } else {
+            let has_limit = tries != Tries::Nothing && least > f32::NEG_INFINITY;
+            let promise = if has_limit { information(soft) - self.fewest as f32 } else { f32::INFINITY };
+            if promise < least {
+                self.promise = promise;
+                return false;
+            }
             if tries == Tries::Received { self.errors = self.osd.run(soft, known, &mut self.word); }
             for t in 0..sums {
                 if self.errors <= 0 { self.errors = self.osd.run(&self.kept[t], known, &mut self.word); }
             }
-            if self.errors <= 0 { return false; }
+            if self.errors <= 0 {
+                self.promise = promise;
+                return false;
+            }
         }
         for (bit, soft) in self.word.iter().zip(soft) {
             if (*soft >= 0.0) as u8 != *bit { self.distance += soft.abs(); }
@@ -70,6 +107,7 @@ impl LdpcDecoder {
         let any_known = known.contains(&1);
         let (one, zero) = (all(1.0), all(0.0));
         let (mut stalled, mut before) = (0, 0);
+        self.fewest = LDPC_M as u32;
         for round in 0.. {
             let [a, b, c] = &TABLES.bit_edge;
             for i in 0..LDPC_N {
@@ -86,6 +124,7 @@ impl LdpcDecoder {
                 let parity = (0..CHECK_BITS).fold(zero, |parity, t| parity ^ load(&to_check, t*CHECK_PAD + m).simd_gt(zero));
                 unsatisfied += parity.to_bitmask().count_ones();
             }
+            self.fewest = self.fewest.min(unsatisfied);
             if unsatisfied == 0 {
                 for (bit, z) in self.word.iter_mut().zip(&z) { *bit = (*z > 0.0) as u8; }
                 if is_valid(&self.word) { return true; }
@@ -232,41 +271,44 @@ impl Osd {
 
     /// Fills g with the generator matrix, its columns in the given order, and reduces it to systematic form. The pivot of a
     /// row is searched up to 20 columns past the information bits. Returns whether every row has one.
+    ///
+    /// The matrix is kept by columns: 32 of the 91 bits of column c are part[k][c]. To add the pivot row to the others then
+    /// means to add one mask to all columns that have its bit.
     fn reduce(&mut self) -> bool {
-        for (c, g) in self.g.iter_mut().enumerate() {
-            let column = |b: usize| self.order.get(CODE_WORD_BITS*c + b).map_or(0, |j| COLUMNS[*j]);
-            let mut low: [u64; CODE_WORD_BITS] = std::array::from_fn(|b| column(b) as u64);
-            let mut high: [u64; CODE_WORD_BITS] = std::array::from_fn(|b| (column(b) >> CODE_WORD_BITS) as u64);
+        const PART_BITS: usize = u32::BITS as usize;
+        let mut part = [[0u32; BIT_PAD]; LDPC_K.div_ceil(PART_BITS)];
+        for (c, bit) in self.order.iter().enumerate() {
+            for (k, part) in part.iter_mut().enumerate() { part[c] = (COLUMNS[*bit] >> (PART_BITS*k)) as u32; }
+        }
+        let mut regular = true;
+        for id in 0..LDPC_K {
+            let (own, shift) = (id/PART_BITS, id%PART_BITS);
+            let Some(column) = (id..LDPC_K + OSD_PIVOT_EXTRA).find(|c| part[own][*c] >> shift & 1 != 0) else {
+                regular = false;
+                continue;
+            };
+            if column != id {
+                for part in &mut part { part.swap(id, column); }
+                self.order.swap(id, column);
+            }
+            let mut mask = part.each_ref().map(|part| part[id]);
+            mask[own] ^= 1 << shift;
+            if mask == [0; 3] { continue; }                   // an information bit: nothing to add
+            let first = if regular { id/LANES*LANES } else { 0 };  // the columns before have a single 1
+            let mut has = [0u32; BIT_PAD];
+            for (has, bits) in has[first..].iter_mut().zip(&part[own][first..]) { *has = 0u32.wrapping_sub(bits >> shift & 1); }
+            for (part, mask) in part.iter_mut().zip(mask) {
+                for (bits, has) in part[first..].iter_mut().zip(&has[first..]) { *bits ^= mask & has; }
+            }
+        }
+        for (c, g) in self.g.iter_mut().enumerate() {         // and now by rows
+            let bits = |k: usize, b: usize| part[k].get(CODE_WORD_BITS*c + b).map_or(0, |bits| *bits as u64);
+            let mut low: [u64; CODE_WORD_BITS] = std::array::from_fn(|b| bits(0, b) | bits(1, b) << PART_BITS);
+            let mut high: [u64; CODE_WORD_BITS] = std::array::from_fn(|b| bits(2, b));
             transpose(&mut low);
             transpose(&mut high);
             g[..CODE_WORD_BITS].copy_from_slice(&low);
             g[CODE_WORD_BITS..].copy_from_slice(&high[..SHIFT]);
-        }
-        let mut regular = true;
-        for id in 0..LDPC_K {
-            let (word, shift) = (id >> CODE_WORD_SHIFT, id & CODE_WORD_MASK);
-            let rest = self.g[word][id] >> shift;
-            let column = if rest != 0 { id + rest.trailing_zeros() as usize }
-                else if word == 0 && self.g[1][id] != 0 { CODE_WORD_BITS + self.g[1][id].trailing_zeros() as usize }
-                else { usize::MAX };
-            if column >= LDPC_K + OSD_PIVOT_EXTRA {
-                regular = false;
-                continue;
-            }
-            if column != id {
-                for r in 0..LDPC_K {
-                    let differ = (self.g[word][r] >> shift ^ self.g[column >> CODE_WORD_SHIFT][r] >> (column & CODE_WORD_MASK)) & 1;
-                    self.g[word][r] ^= differ << shift;
-                    self.g[column >> CODE_WORD_SHIFT][r] ^= differ << (column & CODE_WORD_MASK);
-                }
-                self.order.swap(id, column);
-            }
-            let pivot = self.row(id);
-            let mask: [u64; LDPC_K] = std::array::from_fn(|r| 0u64.wrapping_sub(self.g[word][r] >> shift & 1));
-            for (g, p) in self.g.iter_mut().zip(pivot) {
-                for (g, mask) in g.iter_mut().zip(&mask) { *g ^= p & mask; }
-                g[id] = p;                                    // the pivot row itself stays
-            }
         }
         regular
     }

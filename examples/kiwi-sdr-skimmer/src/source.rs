@@ -29,12 +29,13 @@
 use std::hash::{BuildHasher, RandomState};
 use std::sync::mpsc::{self, Receiver as Channel, Sender};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use express8rust::{SAMPLE_RATE, SLOT_SAMPLES};
 
 use crate::connection::{Connection, End, Event};
 use crate::constants::*;
+use crate::log::{self, Kind, say, utc_now};
 use crate::receiver::Receiver;
 
 const RATE: f64 = SAMPLE_RATE as f64;
@@ -132,9 +133,6 @@ pub struct Source {
     closed: i64,
 }
 
-fn utc_now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64())
-}
 fn is_over(since: Instant, ms: u64) -> bool {
     since.elapsed() >= Duration::from_millis(ms)
 }
@@ -198,10 +196,13 @@ impl Source {
     fn close_slot(&mut self) {
         let Some(slot) = self.slot.take() else { return };
         self.closed = slot.number;
-        if slot.placed < COVER_MIN { return; }
+        let (start, coverage) = (slot.number as u64*SLOT_SECONDS as u64, (slot.placed as f64/SLOT_SAMPLES as f64).min(1.0));
+        if slot.placed < COVER_MIN {
+            return log::write(start, &[(Kind::Skip, format!("receiver={} received={coverage:.2}, too little", self.now.label()))]);
+        }
         (self.on_slot)(Slot {
-            start: slot.number as u64*SLOT_SECONDS as u64,
-            coverage: (slot.placed as f64/SLOT_SAMPLES as f64).min(1.0),
+            start,
+            coverage,
             level: slot.level_sum/slot.levels.max(1) as f64,
             delay: self.delay,
             receiver: self.now.label(),
@@ -566,6 +567,13 @@ impl Source {
         self.retry_after(0);
     }
 
+    /// This receiver brought no message for a while: goes on to another one, if it is still the one in use and there is a list.
+    pub fn leave(&mut self, receiver: &str) {
+        if self.list.is_empty() || receiver != self.now.label() { return; }
+        say(&format!("{receiver}: no message in {QUIET_SLOTS} slots, going on to another receiver"));
+        self.next();
+    }
+
     /// Says goodbye to the receiver, and waits a little until that is done.
     pub fn stop(mut self) {
         self.connection = None;
@@ -581,10 +589,4 @@ enum Wait {
     Ms(u64),
     /// Longer each time.
     Longer,
-}
-
-/// Tells the user something. The messages go to the other output.
-pub fn say(text: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{text}");
 }

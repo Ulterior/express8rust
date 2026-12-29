@@ -18,8 +18,13 @@ pub const OPT_PASSWORD: &str = "--password";
 pub const OPT_CENTRE: &str = "--cf";
 pub const OPT_WIDTH: &str = "--bw";
 pub const OPT_SAVE: &str = "--save";
+pub const OPT_OUTPUT: &str = "--output";
 pub const FREQ_CHARACTERS: &str = "0123456789.";
-pub const FREQ_EXAMPLE: f64 = 14074.0;                  // kHz, FT8 on 20 m
+// the usual FT8 frequencies of the bands a KiwiSDR receives, in kHz
+pub const BANDS: [(&str, f64); 10] = [("160m", 1840.0), ("80m", 3573.0), ("60m", 5357.0), ("40m", 7074.0), ("30m", 10136.0),
+    ("20m", 14074.0), ("17m", 18100.0), ("15m", 21074.0), ("12m", 24915.0), ("10m", 28074.0)];
+pub const BAND_EXAMPLE: &str = "20m";
+pub const FREQ_EXAMPLE: f64 = 14074.0;
 pub const FREQ_MIN: f64 = 100.0;
 pub const FREQ_MAX: f64 = 32000.0;
 pub const DEPTH_FAST: i32 = 1;
@@ -42,6 +47,7 @@ pub const CTY_FILE: &str = "cty.dat";
 pub const COMMENT: char = '#';                          // starts a comment in the list
 pub const MESSAGE_WIDTH: usize = 22;                    // of the message, before the country
 pub const EXTRA_DEEP_MARK: &str = "*";                  // after the SNR of a message that only --extra-deep finds
+pub const LOG_KIND_WIDTH: usize = 5;                    // of the kind of a line in the file of --output
 
 // ==== times ==================================================================
 
@@ -64,6 +70,9 @@ pub const MS_PER_S: u64 = 1000;
 pub const HZ_PER_KHZ: f64 = 1000.0;
 pub const SECONDS_PER_DAY: u64 = 86400;
 pub const MAX_REDIRECTS: i32 = 6;
+
+pub const THREADS_MAX: usize = 4;                       // of the decoder
+pub const QUIET_SLOTS: i32 = 5;                         // after so many slots without a message it goes on to another receiver
 
 // timing of the audio, see source.rs
 pub const RATE_SPREAD: f64 = 100.0;                     // samples/s; other rates than 12000 are not supported

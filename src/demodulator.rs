@@ -221,17 +221,19 @@ impl Demodulator {
     }
 
     /// The error correction has found a codeword: is it a message? What only depth 3 or a second try finds is checked more
-    /// strictly. So is a free text, because any random bits are one. Fails if the message is too weak to be believed; other
+    /// strictly. So are a free text, because any random bits are one, and rare kinds of message. Fails if the message is too weak to be believed; other
     /// soft bits will not help then. apriori: what was known
     fn accept(&mut self, place: &Place, context: &Context, apriori: Option<&Apriori>) -> Result<Option<Signal>, Failure> {
         let message = message_of(&self.ldpc.word);
         if message::unpack(message, context.calls, "", "").is_none() { return Ok(None); }
         let (tones, errors) = (ldpc_code::tones(message), self.ldpc.errors);
-        let is_free_text = message::is_free_text(message);
-        let is_strict = is_free_text || context.extra_deep || place.is_second || context.depth == DEPTH_DEEP;
-        let slack = if is_free_text && !context.extra_deep { TRACK_CHECK_SLACK_TEXT } else { TRACK_CHECK_SLACK };
+        let (is_rare, is_free_text) = (message::is_rare(message), message::is_free_text(message));
+        let is_strict = is_rare || is_free_text || context.extra_deep || place.is_second || context.depth == DEPTH_DEEP;
+        let (most_errors, slack, share) = if is_rare { (TRACK_CHECK_ERRORS_RARE, -TRACK_CHECK_LEAST_RARE, 0.0) }
+            else if is_free_text { (TRACK_CHECK_ERRORS_RARE, -TRACK_CHECK_LEAST_TEXT, 0.0) }
+            else { (TRACK_CHECK_ERRORS, TRACK_CHECK_SLACK, TRACK_CHECK_SHARE) };
         let known = apriori.map_or(&NOTHING_KNOWN, |apriori| &apriori.known);
-        if is_strict && errors > TRACK_CHECK_ERRORS && !self.is_believable(&tones, known, slack) { return Ok(None); }
+        if is_strict && errors > most_errors && !self.is_believable(&tones, known, slack, share) { return Ok(None); }
         let snr = self.snr(&tones, place.noise);
         if place.good <= SYNC_WEAK && snr < SNR_MIN { return Err(Failure::TryAgain); }
         let time = (place.start - 1) as f32*(1.0/DOWN_RATE as f32);
@@ -240,28 +242,29 @@ impl Demodulator {
     }
 
     /// Error correction of the soft bits of the tracker. If it fails, what it has learnt about the bits helps the tracker to tell
-    /// the tones apart, and it tries again.
+    /// the tones apart, and it tries again, unless the soft bits are hopeless.
     fn decode_tracked(&mut self, soft: &mut SoftBits, tries: Tries) -> bool {
         let (tracker, ldpc) = (made(&mut self.tracker), &mut self.ldpc);
-        if ldpc.decode(soft, &NOTHING_KNOWN, tries) { return true; }
+        if ldpc.decode_if(soft, &NOTHING_KNOWN, tries, TRACK_LEAST_FIRST) { return true; }
+        if ldpc.promise < TRACK_LEAST_ROUNDS { return false; }
         (1..=TRACK_ROUNDS).any(|round| {
             let prior = std::array::from_fn(|i| (TRACK_FEEDBACK*(ldpc.learnt[i] - soft[i])).clamp(-TRACK_FEEDBACK_MAX, TRACK_FEEDBACK_MAX));
             tracker.track(Known::Bits(&prior), soft);
-            ldpc.decode(soft, &NOTHING_KNOWN, if round == TRACK_ROUNDS { tries } else { Tries::Nothing })
+            ldpc.decode_if(soft, &NOTHING_KNOWN, if round == TRACK_ROUNDS { tries } else { Tries::Nothing }, TRACK_LEAST_LAST)
         })
     }
 
     /// Is this message a much better explanation of the recording than a random one? The error correction finds some codeword near
     /// any soft bits if it searches long enough. Among 2^77 messages one is by chance better than the average by a factor of 2^77,
     /// so a real one has to be better than that; by less if some bits were known. slack: a real one between strong neighbours can
-    /// miss that by a little.
-    fn is_believable(&mut self, tones: &tracker::Tones, known: &KnownBits, slack: f32) -> bool {
+    /// miss that by a little, and by a share of the evidence for a signal.
+    fn is_believable(&mut self, tones: &tracker::Tones, known: &KnownBits, slack: f32, share: f32) -> bool {
         let unknown = known[..MSG_BITS].iter().filter(|known| **known == 0).count();
         let tracker = made(&mut self.tracker);
         tracker.prepare(&self.power, &self.amplitude, Some(tones));
         let (message, any) = (tracker.evidence(Known::Tones(tones)), tracker.evidence(Known::Nothing));
         tracker.prepare(&self.power, &self.amplitude, None);  // as it was
-        message - any - LN_2 as f32*unknown as f32 >= -slack - TRACK_CHECK_SHARE*any
+        message - any - LN_2 as f32*unknown as f32 >= -slack - share*any
     }
 
     /// Cuts the band freq - 1.5 ... freq + 8.5 tones out of the spectrum of the recording, moves freq to zero and transforms

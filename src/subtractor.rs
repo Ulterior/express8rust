@@ -102,6 +102,59 @@ impl Filter {
     }
 }
 
+/// The filter that cuts out the band around a bin of the spectrum of the whole recording. It is 0 in the middle of each band that lands
+/// on the wanted one when only every 15th sample is kept, and below 1e-4 in all of them. What it does to the wanted band is known
+/// and undone.
+struct Zoom {
+    /// Its taps for a band around 0 Hz.
+    shape: [f64; ZOOM_ORDER*ZOOM],
+    /// For the power, by the distance from the middle.
+    undo: [f32; ZOOM_GAINS],
+}
+
+static ZOOM_FILTER: LazyLock<Zoom> = LazyLock::new(|| {
+    let mut shape = [0.0; ZOOM_ORDER*ZOOM];
+    shape[0] = 1.0;
+    for _ in 0..ZOOM_ORDER {
+        for i in (0..shape.len()).rev() { shape[i] = shape[i.saturating_sub(ZOOM - 1)..=i].iter().sum(); }
+    }
+    let undo = std::array::from_fn(|k| {
+        let a = PI*k as f64/SLOT_SAMPLES as f64;
+        let gain = if k == 0 { 1.0/ZOOM as f64 } else { a.sin()/(ZOOM as f64*a).sin() };
+        gain.powi(2*ZOOM_ORDER as i32) as f32
+    });
+    Zoom { shape, undo }
+});
+
+/// The power of the signal in x between two bins of the spectrum of the whole recording, both included.
+fn band_power(x: &[f32], fft: &mut Transform, z: &mut [Complex32], from: usize, to: usize) -> f32 {
+    let (filter, middle) = (&*ZOOM_FILTER, (from + to)/2);
+    let mut taps = [([0.0; ZOOM_ROW], [0.0; ZOOM_ROW]); ZOOM_ORDER];
+    for (k, (re, im)) in taps.iter_mut().enumerate() {
+        for i in 0..ZOOM {                                    // the latest sample has the first tap
+            let n = k*ZOOM + ZOOM - 1 - i;
+            let (sin, cos) = (TWO_PI*(middle*n%SLOT_SAMPLES) as f64/SLOT_SAMPLES as f64).sin_cos();
+            re[i] = (filter.shape[n]*cos) as f32;
+            im[i] = (filter.shape[n]*sin) as f32;
+        }
+    }
+    let taps = taps.map(|(re, im)| [load(&re, 0), load(&re, LANES), load(&im, 0), load(&im, LANES)]);
+    let (mut one, mut two) = (ZERO, ZERO);                    // what the next two outputs have so far
+    for (b, z) in z[..SIGNAL_SAMPLES/ZOOM].iter_mut().enumerate() {
+        let x: &[f32; ZOOM_ROW] = x[b*ZOOM..].first_chunk().unwrap();
+        let (x0, x1) = (load(x, 0), load(x, LANES));
+        let [now, next, after] = taps.map(|t| Complex32::new(sum(x0*t[0] + x1*t[1]), sum(x0*t[2] + x1*t[3])));
+        *z = one + now;
+        one = two + next;
+        two = after;
+    }
+    z[SIGNAL_SAMPLES/ZOOM..].fill(ZERO);
+    z[SIGNAL_SAMPLES/ZOOM] = one;
+    z[SIGNAL_SAMPLES/ZOOM + 1] = two;
+    fft.run(z);
+    (from..=to).map(|i| (z[i%ZOOM_FFT].norm_sqr()*filter.undo[i.abs_diff(middle)]) as f64).sum::<f64>() as f32
+}
+
 // ---- working memory ------------------------------------------------------------------------
 
 /// For one start time of the signal: sums over the blocks, and the amplitude at their edges.
@@ -322,15 +375,15 @@ impl Estimate {
 
 impl Trial {
     fn new() -> Self {
-        Self { estimate: Estimate::new(), rest: vec![0.0; REST_LENGTH], z: vec![ZERO; TRIAL_FFT_FIX], ffts: [None, None] }
+        Self { estimate: Estimate::new(), rest: vec![0.0; REST_LENGTH], z: vec![ZERO; TRIAL_FFT], ffts: [None, None] }
     }
 
     /// Power that is left in the band of the signal if it is removed at a start time.
     ///
-    /// With fix, that is the power of the whole signal, as in WSJT-X. By default it is what the original express8 measured:
+    /// With fix, that is the power of the whole signal, as in WSJT-X, but see band_power. By default it is what the original express8 measured:
     /// an FFT over the first 7.5 s only, read at twice the frequency of the signal, and raw samples past the end of the FFT.
     fn power_left(&mut self, audio: &[f32], start: i32, re: &[f32], im: &[f32], freq: f32, fix: bool) -> f32 {
-        let half = if fix { TRIAL_FFT_FIX } else { TRIAL_FFT };
+        let half = TRIAL_FFT;
         let x = &audio[at_signal(start)];
         sum_blocks(&NORMAL, x, re, im, &mut self.estimate.sums);
         self.estimate.amplitude(&NORMAL);
@@ -341,11 +394,13 @@ impl Trial {
         for (i, v) in rest[..SIGNAL_SAMPLES].iter_mut().enumerate() {
             if !(0..SLOT_SAMPLES as i32).contains(&(start + i as i32)) { *v = 0.0; }
         }
-        let z = &mut self.z[..half];
-        for (z, x) in z.iter_mut().zip(rest.chunks_exact(2)) { *z = Complex32::new(x[0], x[1]); }
-        self.ffts[fix as usize].get_or_insert_with(|| Transform::forward(half)).run(z);
         let df = SAMPLE_RATE as f32/SLOT_SAMPLES as f32;
         let (low, high) = (((freq - BAND_BELOW*BAUD)/df) as usize, ((freq + BAND_ABOVE*BAUD)/df) as usize);
+        let fft = self.ffts[fix as usize].get_or_insert_with(|| Transform::forward(if fix { ZOOM_FFT } else { half }));
+        if fix { return band_power(rest, fft, &mut self.z[..ZOOM_FFT], low, high); }
+        let z = &mut self.z[..half];
+        for (z, x) in z.iter_mut().zip(rest.chunks_exact(2)) { *z = Complex32::new(x[0], x[1]); }
+        fft.run(z);
         let power = |i: usize| {
             if i > half { return (rest[2*i] as f64).powi(2) + (rest[2*i + 1] as f64).powi(2); }
             let (a, b, (sin, cos)) = (z[i%half], z[(half - i)%half], (PI*i as f64/half as f64).sin_cos());

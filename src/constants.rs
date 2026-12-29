@@ -79,8 +79,13 @@ pub const FILTER_LEN_LONG: usize = 9600;                // the same in the last 
 pub const PHASE_BLOCK: usize = 32;                      // samples per phase block
 pub const TRIALS: usize = 3;                            // start times compared by the refinement
 pub const TRIAL_STEP: i32 = 90;                         // samples between them
-pub const TRIAL_FFT: usize = 45000;                     // half the real FFT that measures the rest ...
-pub const TRIAL_FFT_FIX: usize = 90000;                 //   ... and with the corrected refinement
+pub const TRIAL_FFT: usize = 45000;                     // half the real FFT that measures the rest
+// the corrected refinement measures only the band of the signal, which a filter cuts out
+pub const ZOOM: usize = 15;                             // its output is needed at every 15th sample. It is a sum of as many ...
+pub const ZOOM_ORDER: usize = 3;                        //   ... this many times over
+pub const ZOOM_ROW: usize = 16;                         // a block of samples and one more, for whole vectors
+pub const ZOOM_FFT: usize = SLOT_SAMPLES/ZOOM;          // of that output
+pub const ZOOM_GAINS: usize = 480;                      // bins from the middle of the band to its ends, and some more
 
 // ==== 3  decoder settings ====================================================
 
@@ -94,7 +99,7 @@ pub const EARLY_MAX_DT: f32 = 0.396;                    // s: later signals are 
 pub const PASSES_FAST: usize = 2;                       // passes per stage at depth 1 ...
 pub const PASSES_FULL: usize = 3;                       //   ... and at depths 2 and 3
 pub const TRIED_TRACKER: i32 = 8;                       // added to the depth for failed candidates that were tried with the tracker
-pub const MAX_PASSES: usize = 12;                       // searches per recording
+pub const MAX_PASSES: usize = 15;                       // searches per recording
 
 // band searched, Hz
 pub const BAND_LOW: i32 = 200;
@@ -223,8 +228,21 @@ pub const TRACK_ALL: f32 = 25.0;                        // with all models
 // exact: this much, and this share of the evidence for a signal.
 pub const TRACK_CHECK_ERRORS: i32 = 24;
 pub const TRACK_CHECK_SLACK: f32 = 10.0;
-pub const TRACK_CHECK_SLACK_TEXT: f32 = 5.0;            // the same for a free text or telemetry, but not with the tracker
 pub const TRACK_CHECK_SHARE: f32 = 0.01;
+// Some kinds of message are rare on the air, but random bits are often one: /R at a callsign, /P at both, R with a locator, the
+// contest messages, a callsign of 11 characters. Free text and telemetry can be any bits. These are checked from fewer errors on,
+// and have to be better than chance by this much.
+pub const TRACK_CHECK_ERRORS_RARE: i32 = 16;
+pub const TRACK_CHECK_LEAST_RARE: f32 = 5.0;
+pub const TRACK_CHECK_LEAST_TEXT: f32 = 0.0;
+// What the soft bits of the tracker have to promise, or the ordered-statistics decoding is left out: their information in bits, of
+// which a message needs 91, less the fewest failed checks of belief propagation. The least with which a message was found in 861
+// busy slots is given behind.
+pub const TRACK_LEAST_FIRST: f32 = -15.0;               // in the first round: -8
+pub const TRACK_LEAST_ROUNDS: f32 = 5.0;                // in the first round, for more rounds: 11
+pub const TRACK_LEAST_LAST: f32 = 8.0;                  // in the last round: 15
+pub const INFORMATION_STEPS: usize = 16;                // table of the information in a soft bit: steps for 1 ...
+pub const INFORMATION_SIZE: usize = 256;                //   ... and all of them
 
 // a-priori decoding: the types of known message
 pub const AP_CQ: i32 = 1;                               // CQ ??? ???
@@ -304,6 +322,10 @@ pub const SUFFIX_R: &str = "/R";
 // message types: i3, and n3 when i3 is 0
 pub const N3_BIT: usize = 71;                           // their place in the message
 pub const I3_BIT: usize = 74;
+pub const SUFFIX_1_BIT: usize = 28;                     // in a standard message: /R or /P at the first callsign, ...
+pub const SUFFIX_2_BIT: usize = 57;                     //   ... at the second, ...
+pub const ROGER_BIT: usize = 58;                        //   ... R before what follows, ...
+pub const GRID4_BIT: usize = 59;                        //   ... and the locator or report
 pub const TYPE_BITS: usize = 3;
 pub const TYPE_MASK: u128 = (1 << TYPE_BITS) - 1;
 pub const I3_N3: u32 = 0;
@@ -331,6 +353,7 @@ pub const TOKEN_CQ_NUM_LAST: u32 = 1002;
 pub const TOKEN_CQ_ABC: u32 = 1003;                     // CQ with 1 to 4 letters ...
 pub const TOKEN_CQ_ABC_LAST: u32 = 532443;
 pub const CALL58_BITS: usize = 58;                      // a whole callsign
+pub const CALL58_LONG: u128 = (HASH_CHARS.len() as u128).pow(CALL_LEN as u32 - 1);  // from here on it does not start with a blank
 pub const CALL_AREA_MIN: usize = 2;                     // place of the digit of a standard callsign: 2nd ...
 pub const CALL_AREA_MAX: usize = 3;                     //   ... or 3rd character
 pub const CALL_SUFFIX_MAX: usize = 3;                   // letters after it

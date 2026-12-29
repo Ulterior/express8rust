@@ -7,6 +7,7 @@ use crate::band::{Band, Failure};
 use crate::callsigns::Callsigns;
 use crate::constants::*;
 use crate::demodulator::{Apriori, Context, Demodulator, Signal};
+use crate::ldpc_code::Message as MessageBits;
 use crate::message;
 use crate::search::Search;
 use crate::simd::round;
@@ -192,6 +193,24 @@ fn limit_band(low: i32, high: i32) -> (i32, i32) {
     if high > BAND_HIGH_LIMIT { (low.min(BAND_HIGH_LIMIT - width), BAND_HIGH_LIMIT) } else { (low, high) }
 }
 
+/// What a stage does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// One of depth 1 or 2.
+    Normal,
+    /// One more with the methods of depth 3, or with the corrected time refinement.
+    Beyond,
+    /// One more with the channel tracker, and after that with the longer filter for the subtraction, too.
+    Tracker,
+    TrackerLong,
+}
+
+impl Stage {
+    fn tracks(self) -> bool {
+        matches!(self, Self::Tracker | Self::TrackerLong)
+    }
+}
+
 /// Has the end of a signal arrived by the middle stage?
 fn is_early(signal: &Signal) -> bool {
     signal.time - NOMINAL_START < EARLY_MAX_DT
@@ -261,13 +280,18 @@ impl Decoder {
         self.sync = None;
         self.audio.copy_from_slice(&self.received);
         if options.depth == Depth::Fast {
-            self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, false, false);
+            self.passes(&settings, PASSES_FAST, SYNCMIN_NORMAL, &apriori, 0, Stage::Normal);
         } else {
-            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, false, false);
+            self.passes(&settings, PASSES_FULL, SYNCMIN_EARLY, &[], 0, Stage::Normal);
             self.full_stage(&settings, &apriori);
-            if settings.extra_deep || options.depth == Depth::Deep || options.refine_fix { self.one_more_stage(&settings, &apriori, false); }
-            if settings.extra_deep { self.one_more_stage(&settings, &apriori, true); }
+            if settings.extra_deep {
+                self.one_more_stage(&settings, &apriori, Stage::Tracker);
+                self.one_more_stage(&settings, &apriori, Stage::TrackerLong);
+            }
+            // the tracker misses a few messages that the methods of depth 3 find
+            if options.depth == Depth::Deep || options.refine_fix && !settings.extra_deep { self.one_more_stage(&settings, &apriori, Stage::Beyond); }
         }
+        self.merge_doubles();
         std::mem::take(&mut self.messages)
     }
 
@@ -284,17 +308,17 @@ impl Decoder {
         for signal in self.signals.iter().filter(|signal| !is_early(signal)) {
             self.subtractor.remove(&self.workers, &mut self.audio, signal, true, false, None, false);
         }
-        self.passes(settings, PASSES_FULL, SYNCMIN_NORMAL, apriori, self.signals.len(), false, false);
+        self.passes(settings, PASSES_FULL, SYNCMIN_NORMAL, apriori, self.signals.len(), Stage::Normal);
     }
 
-    /// What goes beyond depth 2, on what is left of the recording. is_long: with the longer filter
-    fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori], is_long: bool) {
+    /// What goes beyond depth 2, on what is left of the recording.
+    fn one_more_stage(&mut self, settings: &Settings, apriori: &[Apriori], stage: Stage) {
         self.audio.copy_from_slice(&self.received);
         for (signal, start) in self.signals.iter().zip(&mut self.starts) {
-            *start = self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true, *start, is_long);
+            *start = self.subtractor.remove(&self.workers, &mut self.audio, signal, true, true, *start, stage == Stage::TrackerLong);
         }
-        let threshold = if settings.extra_deep { SYNCMIN_TRACK } else if settings.depth == DEPTH_DEEP { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
-        self.passes(settings, PASSES_FULL, threshold, apriori, 0, true, is_long);
+        let threshold = if stage.tracks() { SYNCMIN_TRACK } else if settings.depth == DEPTH_DEEP { SYNCMIN_DEEP } else { SYNCMIN_NORMAL };
+        self.passes(settings, PASSES_FULL, threshold, apriori, 0, stage);
     }
 
     /// Decodes and subtracts the signals in the audio.
@@ -302,11 +326,9 @@ impl Decoder {
     /// * count: most passes to make
     /// * threshold: least strength of a candidate
     /// * known: how many of the signals were already known at the start
-    /// * is_beyond: is this a stage that goes beyond depth 2?
-    /// * is_long: subtract with the longer filter
-    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, is_beyond: bool, is_long: bool) {
-        let track = is_beyond && settings.extra_deep;
-        let full = if is_beyond { settings.depth } else { settings.depth.min(DEPTH_NORMAL) };
+    fn passes(&mut self, settings: &Settings, count: usize, threshold: f32, apriori: &[Apriori], known: usize, stage: Stage) {
+        let (track, is_long) = (stage.tracks(), stage == Stage::TrackerLong);
+        let full = if stage == Stage::Normal { settings.depth.min(DEPTH_NORMAL) } else { settings.depth };
         self.mine = (0..known).collect();
         let mut found_before = 0;
         for pass in 1..=count {
@@ -339,7 +361,7 @@ impl Decoder {
                 match result {
                     Ok(signal) => {
                         self.subtractor.remove(&self.workers, &mut self.audio, &signal, false, false, None, is_long);
-                        self.add(signal, settings, is_beyond);
+                        self.add(signal, settings, stage);
                     }
                     Err(Failure::TryAgain) => {}
                     Err(failure) => self.band.record_failure(candidate, method, failure),
@@ -349,14 +371,14 @@ impl Decoder {
     }
 
     /// Keeps a decoded signal if its message is new.
-    fn add(&mut self, signal: Signal, settings: &Settings, is_beyond: bool) {
+    fn add(&mut self, signal: Signal, settings: &Settings, stage: Stage) {
         let read = message::unpack(signal.message, &self.callsigns, &settings.my_call, &settings.his_call);
         let (text, heard) = read.unwrap_or_default();
         for call in heard { self.callsigns.add(&call); }
-        let mut known = self.messages.iter().position(|message| message.text == text);
-        if known.is_none() && is_beyond {                     // a <...> may read differently, so compare the message bits too
-            known = self.signals.iter().position(|other| other.message == signal.message);
-        }
+        // beyond depth 2 a <...> may read differently, so compare the message bits too
+        let is_same = |other: &Signal| stage != Stage::Normal && other.message == signal.message;
+        let known = self.messages.iter().zip(&self.signals).position(|(message, other)| message.text == text || is_same(other));
+        if let Some(i) = known && is_same(&self.signals[i]) { self.messages[i].text.clone_from(&text); }  // it may know the callsign
         if known.is_none() && self.messages.len() >= MAX_DECODES { return; }
         self.mine.insert(known.unwrap_or(self.messages.len()));
         if known.is_some() { return; }
@@ -368,9 +390,26 @@ impl Decoder {
             sync: signal.sync,
             quality: 1.0 - (signal.errors as f32 + signal.distance)/QUAL_SCALE,
             apriori_type: signal.apriori,
-            extra_deep: is_beyond && settings.extra_deep,
+            extra_deep: stage.tracks(),
         });
         self.signals.push(signal);
         self.starts.push(None);
+    }
+
+    /// A callsign that was <...> at first can be known later in the slot, so a message can be there twice, with the same bits but
+    /// another text. Both are subtracted, because taking out what is left of the signal uncovers others. Here the first one stays,
+    /// with the newer text.
+    fn merge_doubles(&mut self) {
+        let mut places: Vec<(MessageBits, usize)> = Vec::new();
+        let mut merged: Vec<Message> = Vec::new();
+        for (message, signal) in std::mem::take(&mut self.messages).into_iter().zip(&self.signals) {
+            if let Some((_, place)) = places.iter().find(|(bits, _)| *bits == signal.message) {
+                merged[*place].text = message.text;
+            } else {
+                places.push((signal.message, merged.len()));
+                merged.push(message);
+            }
+        }
+        self.messages = merged;
     }
 }

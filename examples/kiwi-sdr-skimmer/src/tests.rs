@@ -43,6 +43,20 @@ fn delay() {
 }
 
 #[test]
+fn bands() {
+    for (name, khz) in [("20m", 14074.0), ("17M", 18100.0), ("160m", 1840.0)] { assert_eq!(band_khz(name), Some(khz)); }
+    for name in ["", "m", "20", "14074", "2m"] { assert_eq!(band_khz(name), None); }
+}
+
+#[test]
+fn quiet_receivers() {
+    let mut quiet = QuietFinder::default();
+    let mut add = |receiver, messages: &[usize]| messages.iter().map(|n| quiet.add(receiver, *n)).collect::<Vec<bool>>();
+    assert_eq!(add("a", &[0, 0, 0, 0, 1, 0, 0]), [false; 7]);
+    assert_eq!(add("b", &[0, 0, 0, 0, 0, 0]), [false, false, false, false, true, false]);        // counted for each receiver alone
+}
+
+#[test]
 fn dates() {
     assert_eq!(clock(0), ([1970, 1, 1], [0, 0, 0]));
     assert_eq!(clock(951_782_400), ([2000, 2, 29], [0, 0, 0]));

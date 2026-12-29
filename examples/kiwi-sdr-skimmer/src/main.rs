@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{self, Receiver as Channel, Sender};
+use std::sync::mpsc::{self, Receiver as Channel, Sender, TrySendError};
 use std::time::Instant;
 use std::{env, fs, thread};
 
@@ -18,6 +18,7 @@ use express8rust::{Countries, DecodeOptions, Decoder, Depth, Message, SAMPLE_RAT
 mod connection;
 mod constants;
 mod delay;
+mod log;
 mod receiver;
 mod source;
 #[cfg(test)]
@@ -25,8 +26,9 @@ mod tests;
 
 use constants::*;
 use delay::DelayFinder;
+use log::{Kind, clock, say, utc_now};
 use receiver::Receiver;
-use source::{Settings, Slot, Source, say};
+use source::{Settings, Slot, Source};
 
 /// Ctrl+C, or nobody reads the messages any more.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -34,15 +36,22 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicBool = AtomicBool::new(false);
 
 fn usage() -> String {
+    let [first, second] = [&BANDS[..BANDS.len()/2], &BANDS[BANDS.len()/2..]].map(|bands| {
+        bands.iter().map(|(name, khz)| format!("{name} {khz}")).collect::<Vec<_>>().join(", ")
+    });
     format!("\
-usage: kiwi-sdr-skimmer <frequency in kHz> [address] [options]
+usage: kiwi-sdr-skimmer <band or frequency in kHz> [address] [options]
 
 Decodes FT8 live from a KiwiSDR receiver on the internet. Enter changes to another
 receiver of the list, Ctrl+C stops.
 Without an address it takes receivers from {LIST_FILE}, in random order.
-It also goes on to those when the given receiver fails.
+It also goes on to those when the given receiver fails, or when a receiver brings no
+message in {QUIET_SLOTS} slots.
 
-example: kiwi-sdr-skimmer {FREQ_EXAMPLE}
+example: kiwi-sdr-skimmer {BAND_EXAMPLE}
+
+  bands: {first},
+         {second}
 
   {OPT_DEPTH} N        1, 2 or 3 ({DEPTH_DEEP})
   {OPT_EXTRA_DEEP}     search longer for weak signals; what only this finds has a {EXTRA_DEEP_MARK} after the SNR
@@ -52,7 +61,8 @@ example: kiwi-sdr-skimmer {FREQ_EXAMPLE}
   {OPT_USER} NAME      name in the receiver's list of users ({USER_DEFAULT})
   {OPT_PASSWORD} PW    password for the given address
   {OPT_CENTRE} HZ, {OPT_WIDTH} HZ  centre and width of the passband ({CENTRE_DEFAULT}, {WIDTH_DEFAULT})
-  {OPT_SAVE} FOLDER    also save every slot as a WAV file")
+  {OPT_SAVE} FOLDER    also save every slot as a WAV file
+  {OPT_OUTPUT} FILE    also write everything to this file: messages with details, receivers, errors")
 }
 
 // ---- the command line ----------------------------------------------------------------------
@@ -70,6 +80,12 @@ struct Output {
 enum Stop {
     Usage(String),
     Unreadable(PathBuf),
+    Unwritable(PathBuf),
+}
+
+/// The frequency of a band such as 20m.
+fn band_khz(name: &str) -> Option<f64> {
+    BANDS.iter().find(|(band, _)| band.eq_ignore_ascii_case(name)).map(|(_, khz)| *khz)
 }
 
 /// A file next to the program, or in a folder above.
@@ -93,10 +109,11 @@ fn read_arguments(args: &[String]) -> Result<(Settings, Vec<Receiver>, Output), 
     let wrong = |why: String| Err(Stop::Usage(why));
     let (mut freq, mut address, mut depth, mut centre, mut width) = (0.0, None, DEPTH_DEEP, CENTRE_DEFAULT, WIDTH_DEFAULT);
     let (mut extra_deep, mut json, mut user, mut password) = (false, false, USER_DEFAULT.to_string(), String::new());
-    let (mut list_file, mut country_file, mut folder) = (None, None, None);
+    let (mut list_file, mut country_file, mut folder, mut log_file) = (None, None, None, None);
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
-        let is_number = arg.bytes().any(|b| b.is_ascii_digit()) && arg.chars().all(|c| FREQ_CHARACTERS.contains(c)) && arg.parse::<f64>().is_ok();
+        let is_number = arg.bytes().any(|b| b.is_ascii_digit()) && arg.chars().all(|c| FREQ_CHARACTERS.contains(c));
+        let khz = band_khz(arg).or_else(|| arg.parse().ok().filter(|_| is_number));
         let is_option = arg.starts_with('-');
         match arg.as_str() {
             OPT_EXTRA_DEEP => extra_deep = true,
@@ -114,16 +131,19 @@ fn read_arguments(args: &[String]) -> Result<(Settings, Vec<Receiver>, Output), 
                     (OPT_USER, Some(text), _) => user = text,
                     (OPT_PASSWORD, Some(text), _) => password = text,
                     (OPT_SAVE, Some(text), _) => folder = Some(PathBuf::from(text)),
+                    (OPT_OUTPUT, Some(text), _) => log_file = Some(PathBuf::from(text)),
                     _ => return wrong(format!("cannot use \"{arg}\"")),
                 }
             }
-            _ if freq == 0.0 && !is_number => return wrong(format!("the frequency has to come first, not \"{arg}\"")),
-            _ if freq == 0.0 => freq = arg.parse().unwrap_or(0.0),
-            _ if address.is_none() && !is_number && !arg.is_empty() => address = Some(arg),
+            _ if freq == 0.0 => match khz {
+                Some(khz) => freq = khz,
+                None => return wrong(format!("the band or frequency has to come first, not \"{arg}\"")),
+            },
+            _ if address.is_none() && khz.is_none() && !arg.is_empty() => address = Some(arg),
             _ => return wrong(format!("cannot use \"{arg}\"")),
         }
     }
-    if freq == 0.0 { return wrong("the frequency is missing".into()); }
+    if freq == 0.0 { return wrong("the band or frequency is missing".into()); }
     let depth = match depth {
         DEPTH_FAST if extra_deep => return wrong(format!("{OPT_EXTRA_DEEP} needs depth 2 or 3")),
         DEPTH_FAST => Depth::Fast,
@@ -135,6 +155,7 @@ fn read_arguments(args: &[String]) -> Result<(Settings, Vec<Receiver>, Output), 
     if !(WIDTH_MIN..=PASSBAND_MAX).contains(&width) || !(width/2..=PASSBAND_MAX - width/2).contains(&centre) {
         return wrong(format!("the passband must be at least {WIDTH_MIN} Hz wide and within 0 to {PASSBAND_MAX} Hz"));
     }
+    if let Some(file) = log_file { log::open(&file).map_err(|_| Stop::Unwritable(file))?; }
     let given = match address {
         Some(text) => Some(Receiver::parse(text).ok_or_else(|| Stop::Usage(format!("\"{text}\" is not an address")))?),
         None => None,
@@ -146,12 +167,31 @@ fn read_arguments(args: &[String]) -> Result<(Settings, Vec<Receiver>, Output), 
         Some(file) => Some(Countries::read(&file).map_err(|_| Stop::Unreadable(file))?),
         None => None,
     };
+    let (low, high) = (centre - width/2, centre + width/2);
+    log::note(Kind::Start, format!("kiwi-sdr-skimmer {} for {} {}, {freq:.3} kHz, passband {low} to {high} Hz, depth {}{}, {} threads, {}, {} receivers in the list{}",
+        env!("CARGO_PKG_VERSION"), env::consts::OS, env::consts::ARCH, depth as i32, if extra_deep { " --extra-deep" } else { "" }, threads(),
+        given.as_ref().map_or("no address".into(), |receiver| format!("address {}", receiver.label())), list.len(),
+        folder.as_ref().map_or(String::new(), |folder: &PathBuf| format!(", slots saved in {}", folder.display()))));
+    log::note(Kind::Start, format!("msg: SNR in dB ({EXTRA_DEEP_MARK} only extra deep found it), time offset in s, Hz, sync, quality, message | country"));
     let settings = Settings { address: given, freq_khz: freq, centre_hz: centre, width_hz: width, user, password };
     let decode = DecodeOptions { depth, extra_deep, ..Default::default() };
     Ok((settings, list, Output { freq, decode, json, countries, folder }))
 }
 
+/// Of the decoder.
+fn threads() -> usize {
+    thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS_MAX)
+}
+
 // ---- receive -------------------------------------------------------------------------------
+
+/// What the decoder finds out about a receiver.
+enum Found {
+    /// Its audio arrives so late, in s.
+    Delay(String, f64),
+    /// It has brought no message for a while: it may have no antenna, or the band is closed.
+    Quiet(String),
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -170,35 +210,67 @@ fn main() -> ExitCode {
             say(&format!("cannot read {}", file.display()));
             return EXIT_BAD_INPUT.into();
         }
+        Err(Stop::Unwritable(file)) => {
+            say(&format!("cannot write {}", file.display()));
+            return EXIT_BAD_INPUT.into();
+        }
     };
     // a second Ctrl+C ends it at once
     let handler = ctrlc::set_handler(|| if INTERRUPTED.swap(true, SeqCst) { process::exit(EXIT_INTERRUPTED); });
     say(if handler.is_ok() { "Enter: another receiver, Ctrl+C: stop" } else { "Enter: another receiver" });
 
-    let ((slots, waiting), (found, delays)) = (mpsc::sync_channel(SLOTS_WAITING), mpsc::channel());
-    let mut source = Source::new(settings, list, Box::new(move |slot| if slots.try_send(slot).is_err() {
+    let ((slots, waiting), (tell, found)) = (mpsc::sync_channel(SLOTS_WAITING), mpsc::channel());
+    let mut source = Source::new(settings, list, Box::new(move |slot| if let Err(TrySendError::Full(slot) | TrySendError::Disconnected(slot)) = slots.try_send(slot) {
         say(&format!("decoding takes too long, a slot is left out; try a lower {OPT_DEPTH}"));
+        log::write(slot.start, &[(Kind::Skip, format!("receiver={} received={:.2}, no time to decode it", slot.receiver, slot.coverage))]);
     }));
-    let decoding = thread::spawn(move || decode_all(&output, waiting, found));
+    let decoding = thread::spawn(move || decode_all(&output, waiting, tell));
     thread::spawn(|| for _ in io::stdin().lock().split(b'\n').map_while(Result::ok) { NEXT.store(true, SeqCst); });
 
     source.start();
     let mut is_working = true;
     while is_working && !INTERRUPTED.load(SeqCst) {
         is_working = source.step();
-        for (receiver, delay) in delays.try_iter() { source.set_delay(&receiver, delay); }
-        if NEXT.swap(false, SeqCst) { source.next(); }
+        for found in found.try_iter() {
+            match found {
+                Found::Delay(receiver, delay) => source.set_delay(&receiver, delay),
+                Found::Quiet(receiver) => source.leave(&receiver),
+            }
+        }
+        if NEXT.swap(false, SeqCst) {
+            log::note(Kind::Note, "Enter was pressed".into());
+            source.next();
+        }
     }
     source.stop();                                            // with it goes its end of the channel, and the decoder stops, too
     let _ = decoding.join();
+    log::note(Kind::Note, if is_working { "stopped" } else { "no receiver left, stopped" }.into());
+    log::close();
     if is_working { ExitCode::SUCCESS } else { EXIT_BAD_INPUT.into() }
 }
 
 // ---- decode and print ----------------------------------------------------------------------
 
-/// What the decoder finds out about the delay of a receiver goes into found.
-fn decode_all(output: &Output, slots: Channel<Slot>, found: Sender<(String, f64)>) {
-    let (mut decoder, mut finder) = (Decoder::new(), DelayFinder::default());
+/// Notices when a receiver brings no messages.
+#[derive(Default)]
+struct QuietFinder {
+    receiver: String,
+    empty: i32,
+}
+
+impl QuietFinder {
+    /// Takes the number of messages of a slot. Returns whether QUIET_SLOTS slots in a row had none.
+    fn add(&mut self, receiver: &str, messages: usize) -> bool {
+        if self.receiver != receiver { *self = Self { receiver: receiver.into(), empty: 0 }; }
+        self.empty = if messages == 0 { self.empty + 1 } else { 0 };
+        let is_quiet = self.empty >= QUIET_SLOTS;
+        if is_quiet { self.empty = 0; }
+        is_quiet
+    }
+}
+
+fn decode_all(output: &Output, slots: Channel<Slot>, tell: Sender<Found>) {
+    let (mut decoder, mut finder, mut quiet) = (Decoder::with_threads(threads()), DelayFinder::default(), QuietFinder::default());
     for slot in slots {
         if let Some(folder) = &output.folder { save(folder, &slot); }
         let begin = Instant::now();
@@ -206,24 +278,50 @@ fn decode_all(output: &Output, slots: Channel<Slot>, found: Sender<(String, f64)
         let seconds = begin.elapsed().as_secs_f64();
         let part = if slot.coverage < COVER_FULL { format!("  ({:.0}% of the slot received)", 100.0*slot.coverage) } else { String::new() };
         let (_, [h, m, s]) = clock(slot.start);
-        say(&format!("---- {h:02}:{m:02}:{s:02} UTC  {}  {:.0} dBm{part}", slot.receiver, slot.level));
+        tell_user(&format!("---- {h:02}:{m:02}:{s:02} UTC  {}  {:.0} dBm{part}", slot.receiver, slot.level));
         let text: String = messages.iter().map(|m| (if output.json { json(output, &slot, m) } else { row(output, &slot, m) }) + "\n").collect();
         let mut out = io::stdout();
         if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() { INTERRUPTED.store(true, SeqCst); }
-        say(&format!("{} message{}, decoded in {seconds:.2} s", messages.len(), if messages.len() == 1 { "" } else { "s" }));
+        tell_user(&format!("{} message{}, decoded in {seconds:.2} s", messages.len(), if messages.len() == 1 { "" } else { "s" }));
+        log::write(slot.start, &log_lines(output, &slot, &messages, seconds));
+        if quiet.add(&slot.receiver, messages.len()) { let _ = tell.send(Found::Quiet(slot.receiver.clone())); }
         let offsets: Vec<f64> = messages.iter().map(|m| m.time_offset as f64).collect();
         let Some(delay) = finder.add(&slot.receiver, slot.delay, &offsets) else { continue };
         if !messages.is_empty() && (delay - slot.delay).abs() > SLIP_S {
             say(&format!("the audio arrives {:.1} s {}, corrected from now on", delay.abs(), if delay > 0.0 { "late" } else { "early" }));
         }
-        let _ = found.send((slot.receiver, delay));
+        let _ = tell.send(Found::Delay(slot.receiver, delay));
     }
+}
+
+/// The same as say(), but not for the log file, which gets the slot in its own form.
+fn tell_user(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+fn country_of(output: &Output, message: &Message) -> Option<String> {
+    let countries = output.countries.as_ref()?;
+    countries.find(Countries::sender_of(&message.text)?).map(|country| country.name)
+}
+
+/// The slot and its messages, for the file of --output.
+fn log_lines(output: &Output, slot: &Slot, messages: &[Message], seconds: f64) -> Vec<(Kind, String)> {
+    let energy: f64 = slot.samples.iter().map(|v| (*v as f64).powi(2)).sum();
+    let rms = (energy/(slot.coverage*slot.samples.len() as f64)).sqrt();
+    let peak = slot.samples.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    let ready = utc_now() - slot.start as f64 - SLOT_SECONDS;
+    let first = format!("receiver={} level={:.0} received={:.2} delay={:.2} rms={rms:.0} peak={peak} messages={} decode_s={seconds:.2} ready_s={ready:.1}",
+        slot.receiver, slot.level, slot.coverage, slot.delay, messages.len());
+    let row = |m: &Message| {
+        let (mark, country) = (if m.extra_deep { EXTRA_DEEP_MARK } else { " " }, country_of(output, m).map_or(String::new(), |name| format!(" | {name}")));
+        format!("{:4}{mark} {:5.1} {:6.1} {:5.1} {:5.2}  {}{country}", m.snr, m.time_offset, m.frequency, m.sync, m.quality, m.text)
+    };
+    std::iter::once((Kind::Slot, first)).chain(messages.iter().map(|m| (Kind::Message, row(m)))).collect()
 }
 
 /// As in WSJT-X: time, SNR, time offset, frequency and message; then the country.
 fn row(output: &Output, slot: &Slot, message: &Message) -> String {
-    let country = output.countries.as_ref().and_then(|countries| countries.find(Countries::sender_of(&message.text)?));
-    let text = country.map_or(message.text.clone(), |country| format!("{:MESSAGE_WIDTH$}  {}", message.text, country.name));
+    let text = country_of(output, message).map_or(message.text.clone(), |country| format!("{:MESSAGE_WIDTH$}  {country}", message.text));
     let ((_, [h, m, s]), mark) = (clock(slot.start), if message.extra_deep { EXTRA_DEEP_MARK } else { " " });
     format!("{h:02}{m:02}{s:02} {:4}{mark}{:5.1} {:5.0} ~  {text}", message.snr, message.time_offset, message.frequency)
 }
@@ -241,20 +339,4 @@ fn save(folder: &Path, slot: &Slot) {
     let file = folder.join(format!("{:02}{month:02}{day:02}_{h:02}{m:02}{s:02}.wav", year%100));
     let wav = Wav { sample_rate: SAMPLE_RATE, samples: slot.samples.clone() };
     if fs::write(&file, wav.to_bytes()).is_err() { say(&format!("cannot write {}", file.display())); }
-}
-
-/// Year, month and day, and hours, minutes and seconds, UTC, from the seconds since 1970.
-fn clock(seconds: u64) -> ([u64; 3], [u64; 3]) {
-    let is_leap = |year: u64| year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let (mut days, second, mut year, mut month) = (seconds/SECONDS_PER_DAY, seconds%SECONDS_PER_DAY, 1970, 1);
-    while days >= 365 + is_leap(year) as u64 {
-        days -= 365 + is_leap(year) as u64;
-        year += 1;
-    }
-    for length in [31, 28 + is_leap(year) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30] {
-        if days < length { break; }
-        days -= length;
-        month += 1;
-    }
-    ([year, month, days + 1], [second/3600, second/60%60, second%60])
 }

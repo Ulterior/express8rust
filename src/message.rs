@@ -118,6 +118,24 @@ pub fn is_free_text(bits: Message) -> bool {
     i3(bits) == I3_N3 && matches!(n3(bits), N3_FREE_TEXT | N3_TELEMETRY)
 }
 
+/// Is it of a kind that stations hardly send, but random bits often are? In a standard message /R at a callsign, /P at both, or R
+/// with a locator; the contest messages; and a callsign of the greatest length.
+pub fn is_rare(bits: Message) -> bool {
+    let field = |from: usize, width: usize| bits >> (MSG_BITS - from - width) & ((1 << width) - 1);
+    let (first, second) = (field(SUFFIX_1_BIT, 1) != 0, field(SUFFIX_2_BIT, 1) != 0);
+    let is_roger_grid = field(ROGER_BIT, 1) != 0 && field(GRID4_BIT, GRID4_BITS) <= MAX_GRID4 as u128;
+    match (i3(bits), n3(bits)) {
+        (I3_N3, n3) => matches!(n3, N3_FIELD_DAY | N3_FIELD_DAY_2 | N3_WSPR),
+        (I3_RTTY | I3_EU_VHF, _) => true,
+        (I3_NONSTANDARD, _) => {                              // the callsign follows a hash; blanks can be on either side of it
+            let call = field(HASH12 as usize, CALL58_BITS);
+            call >= CALL58_LONG && !call.is_multiple_of(HASH_CHARS.len() as u128)
+        }
+        (I3_STANDARD, _) => first || second || is_roger_grid,
+        _ => first && second || is_roger_grid,
+    }
+}
+
 // ---- callsigns -----------------------------------------------------------------------------
 
 /// The base callsign of a possibly compound one, if it is a valid callsign.
