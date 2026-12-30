@@ -1,6 +1,7 @@
 // Part of express8rust. License: GPL-3.0-only, see LICENSE; credits and additional terms: see NOTICE.
 //! Decodes FT8 live from a KiwiSDR receiver on the internet and prints the messages. The receiver is served on the main thread,
-//! see source.rs; a second thread decodes the slots, and a third one waits for Enter.
+//! see source.rs; a second thread decodes the slots, and a third one waits for Enter. With --extra-deep the decoding also uses a memory of the
+//! last slots, for messages that are expected.
 
 // arithmetic is written in the way of the formulas: tight products between spaced sums
 #![allow(clippy::precedence)]
@@ -13,7 +14,7 @@ use std::sync::mpsc::{self, Receiver as Channel, Sender, TrySendError};
 use std::time::Instant;
 use std::{env, fs, thread};
 
-use express8rust::{Countries, DecodeOptions, Decoder, Depth, Message, SAMPLE_RATE, Wav};
+use express8rust::{Countries, DecodeOptions, Decoder, Depth, Memory, Message, SAMPLE_RATE, Wav};
 
 mod connection;
 mod constants;
@@ -54,7 +55,8 @@ example: kiwi-sdr-skimmer {BAND_EXAMPLE}
          {second}
 
   {OPT_DEPTH} N        1, 2 or 3 ({DEPTH_DEEP})
-  {OPT_EXTRA_DEEP}     search longer for weak signals; what only this finds has a {EXTRA_DEEP_MARK} after the SNR
+  {OPT_EXTRA_DEEP}     search longer for weak signals; what only this finds has a {EXTRA_DEEP_MARK} after the SNR.
+                     Also look for messages that are expected from the last slots; those have a {EXPECTED_MARK}
   {OPT_JSON}           print each message as a JSON object
   {OPT_CTY}[=FILE] add the country of the caller; with {OPT_JSON} also its zones and position
   {OPT_LIST} FILE      another list of receivers, one address per line
@@ -172,7 +174,7 @@ fn read_arguments(args: &[String]) -> Result<(Settings, Vec<Receiver>, Output), 
         env!("CARGO_PKG_VERSION"), env::consts::OS, env::consts::ARCH, depth as i32, if extra_deep { " --extra-deep" } else { "" }, threads(),
         given.as_ref().map_or("no address".into(), |receiver| format!("address {}", receiver.label())), list.len(),
         folder.as_ref().map_or(String::new(), |folder: &PathBuf| format!(", slots saved in {}", folder.display()))));
-    log::note(Kind::Start, format!("msg: SNR in dB ({EXTRA_DEEP_MARK} only extra deep found it), time offset in s, Hz, sync, quality, message | country"));
+    log::note(Kind::Start, format!("msg: SNR in dB ({EXTRA_DEEP_MARK} only extra deep found it, {EXPECTED_MARK} only because it was expected), time offset in s, Hz, sync, quality, message | country"));
     let settings = Settings { address: given, freq_khz: freq, centre_hz: centre, width_hz: width, user, password };
     let decode = DecodeOptions { depth, extra_deep, ..Default::default() };
     Ok((settings, list, Output { freq, decode, json, countries, folder }))
@@ -271,10 +273,19 @@ impl QuietFinder {
 
 fn decode_all(output: &Output, slots: Channel<Slot>, tell: Sender<Found>) {
     let (mut decoder, mut finder, mut quiet) = (Decoder::with_threads(threads()), DelayFinder::default(), QuietFinder::default());
+    let mut memory = Memory::new();
+    let mut before: Option<(String, f64)> = None;             // the memory is for one receiver, and for times that stay the same
     for slot in slots {
         if let Some(folder) = &output.folder { save(folder, &slot); }
         let begin = Instant::now();
-        let messages = decoder.decode(&slot.samples, &output.decode);
+        let is_same = before.is_some_and(|(receiver, delay)| receiver == slot.receiver && (delay - slot.delay).abs() <= DELAY_STEP/2.0);
+        if !is_same { memory.clear(); }
+        before = Some((slot.receiver.clone(), slot.delay));
+        let messages = if output.decode.extra_deep {
+            decoder.decode_next(&slot.samples, &output.decode, &mut memory, (slot.start as f64/SLOT_SECONDS).round() as i64)
+        } else {
+            decoder.decode(&slot.samples, &output.decode)
+        };
         let seconds = begin.elapsed().as_secs_f64();
         let part = if slot.coverage < COVER_FULL { format!("  ({:.0}% of the slot received)", 100.0*slot.coverage) } else { String::new() };
         let (_, [h, m, s]) = clock(slot.start);
@@ -285,8 +296,8 @@ fn decode_all(output: &Output, slots: Channel<Slot>, tell: Sender<Found>) {
         tell_user(&format!("{} message{}, decoded in {seconds:.2} s", messages.len(), if messages.len() == 1 { "" } else { "s" }));
         log::write(slot.start, &log_lines(output, &slot, &messages, seconds));
         if quiet.add(&slot.receiver, messages.len()) { let _ = tell.send(Found::Quiet(slot.receiver.clone())); }
-        let offsets: Vec<f64> = messages.iter().map(|m| m.time_offset as f64).collect();
-        let Some(delay) = finder.add(&slot.receiver, slot.delay, &offsets) else { continue };
+        let offsets: Vec<f64> = messages.iter().filter(|m| !m.expected).map(|m| m.time_offset as f64).collect();
+        let Some(delay) = finder.add(&slot.receiver, slot.delay, &offsets, messages.len() - offsets.len()) else { continue };
         if !messages.is_empty() && (delay - slot.delay).abs() > SLIP_S {
             say(&format!("the audio arrives {:.1} s {}, corrected from now on", delay.abs(), if delay > 0.0 { "late" } else { "early" }));
         }
@@ -304,6 +315,11 @@ fn country_of(output: &Output, message: &Message) -> Option<String> {
     countries.find(Countries::sender_of(&message.text)?).map(|country| country.name)
 }
 
+/// After the SNR: how was this message found?
+fn mark_of(message: &Message) -> &'static str {
+    if message.expected { EXPECTED_MARK } else if message.extra_deep { EXTRA_DEEP_MARK } else { " " }
+}
+
 /// The slot and its messages, for the file of --output.
 fn log_lines(output: &Output, slot: &Slot, messages: &[Message], seconds: f64) -> Vec<(Kind, String)> {
     let energy: f64 = slot.samples.iter().map(|v| (*v as f64).powi(2)).sum();
@@ -313,7 +329,7 @@ fn log_lines(output: &Output, slot: &Slot, messages: &[Message], seconds: f64) -
     let first = format!("receiver={} level={:.0} received={:.2} delay={:.2} rms={rms:.0} peak={peak} messages={} decode_s={seconds:.2} ready_s={ready:.1}",
         slot.receiver, slot.level, slot.coverage, slot.delay, messages.len());
     let row = |m: &Message| {
-        let (mark, country) = (if m.extra_deep { EXTRA_DEEP_MARK } else { " " }, country_of(output, m).map_or(String::new(), |name| format!(" | {name}")));
+        let (mark, country) = (mark_of(m), country_of(output, m).map_or(String::new(), |name| format!(" | {name}")));
         format!("{:4}{mark} {:5.1} {:6.1} {:5.1} {:5.2}  {}{country}", m.snr, m.time_offset, m.frequency, m.sync, m.quality, m.text)
     };
     std::iter::once((Kind::Slot, first)).chain(messages.iter().map(|m| (Kind::Message, row(m)))).collect()
@@ -322,7 +338,7 @@ fn log_lines(output: &Output, slot: &Slot, messages: &[Message], seconds: f64) -
 /// As in WSJT-X: time, SNR, time offset, frequency and message; then the country.
 fn row(output: &Output, slot: &Slot, message: &Message) -> String {
     let text = country_of(output, message).map_or(message.text.clone(), |country| format!("{:MESSAGE_WIDTH$}  {country}", message.text));
-    let ((_, [h, m, s]), mark) = (clock(slot.start), if message.extra_deep { EXTRA_DEEP_MARK } else { " " });
+    let ((_, [h, m, s]), mark) = (clock(slot.start), mark_of(message));
     format!("{h:02}{m:02}{s:02} {:4}{mark}{:5.1} {:5.0} ~  {text}", message.snr, message.time_offset, message.frequency)
 }
 

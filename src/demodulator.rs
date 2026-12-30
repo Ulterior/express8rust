@@ -61,6 +61,21 @@ pub struct Context<'a> {
     pub qso_freq: i32,
 }
 
+/// For the finder of expected messages, see expected.rs: the amplitudes of all tones of all symbols, divided by the noise, and the power of
+/// that noise.
+pub struct ToneAmplitudes {
+    pub re: [[f32; TONES]; SYMBOLS],
+    pub im: [[f32; TONES]; SYMBOLS],
+    pub noise: [[f32; TONES]; SYMBOLS],
+}
+
+impl ToneAmplitudes {
+    pub fn new() -> Self {
+        let zero = [[0.0; TONES]; SYMBOLS];
+        Self { re: zero, im: zero, noise: zero }
+    }
+}
+
 /// Working memory. An object is for one thread; several of them work at once and only read what they share.
 pub struct Demodulator {
     fft: Transform,
@@ -310,7 +325,7 @@ impl Demodulator {
 
     /// Cuts the band freq - 1.5 ... freq + 8.5 tones out of the spectrum of the recording, moves freq to zero and transforms
     /// back: 2812 samples, 200 per second.
-    fn downsample(&mut self, band: &Band, freq: f32) {
+    pub fn downsample(&mut self, band: &Band, freq: f32) {
         let bin = |freq: f32| (freq/(SAMPLE_RATE as f32/BAND_FFT as f32) + 0.5).floor() as usize;
         let (zero, last, first) = (bin(freq), bin(freq + BAND_ABOVE*BAUD), bin(freq - BAND_BELOW*BAUD));
         let (count, below) = (last - first + 1, zero - first); // the first ones are negative frequencies
@@ -328,6 +343,32 @@ impl Demodulator {
             let (re, im) = split(&self.z, i);
             store(re*scale, &mut self.re, i);
             store(im*scale, &mut self.im, i);
+        }
+    }
+
+    /// After downsample: mean power of a tone in the band.
+    pub fn noise_of_tone(&self) -> f32 {
+        let samples = self.re[..DOWN_SAMPLES].iter().zip(&self.im[..DOWN_SAMPLES]);
+        let power = samples.fold(0.0, |sum, (re, im)| sum + (re*re + im*im) as f64);
+        (power/DOWN_SAMPLES as f64*DOWN_SYMBOL as f64*DOWN_RATE as f64/((BAND_BELOW + BAND_ABOVE)*BAUD) as f64) as f32
+    }
+
+    /// After downsample: the amplitudes of all tones of a signal that begins at start. The noise of a tone is the mean of half the power
+    /// of the others and half of noise. All is 0 outside the recording.
+    pub fn tone_amplitudes(&self, start: i32, noise: f32, to: &mut ToneAmplitudes) {
+        for k in 0..SYMBOLS {
+            let Some(at) = Self::place(start, k) else {
+                (to.re[k], to.im[k], to.noise[k]) = ([0.0; TONES], [0.0; TONES], [0.0; TONES]);
+                continue;
+            };
+            let (r, i) = symbol_tones(&self.re[at..at + DOWN_SYMBOL], &self.im[at..at + DOWN_SYMBOL]);
+            let power: [f32; TONES] = std::array::from_fn(|t| r[t]*r[t] + i[t]*i[t]);
+            let all: f32 = power.iter().sum();
+            let level = power.map(|power| (all - power)*(0.5/(TONES - 1) as f32) + 0.5*noise);
+            let scale = level.map(|level| if level > 0.0 { 1.0/level.sqrt() } else { 0.0 });
+            to.re[k] = std::array::from_fn(|t| r[t]*scale[t]);
+            to.im[k] = std::array::from_fn(|t| i[t]*scale[t]);
+            to.noise[k] = level;
         }
     }
 
@@ -445,9 +486,14 @@ impl Demodulator {
     /// Signal-to-noise ratio in dB.
     fn snr(&self, tones: &[u8; SYMBOLS], noise: f32) -> f32 {
         let signal = self.power.iter().zip(tones).fold(0.0, |sum, (power, tone)| sum + power[*tone as usize]);
-        let ratio = signal/noise/SNR_NOISE_SCALE - 1.0;
-        DB_PER_BEL*(if ratio > SNR_RATIO_MIN { ratio } else { SNR_RATIO_FLOOR }).log10() - SNR_BANDWIDTH_DB
+        snr_of(signal, noise)
     }
+}
+
+/// Signal-to-noise ratio in dB, from the power in the tones of a signal.
+pub fn snr_of(signal: f32, noise: f32) -> f32 {
+    let ratio = signal/noise/SNR_NOISE_SCALE - 1.0;
+    DB_PER_BEL*(if ratio > SNR_RATIO_MIN { ratio } else { SNR_RATIO_FLOOR }).log10() - SNR_BANDWIDTH_DB
 }
 
 const NOTHING_KNOWN: KnownBits = [0; LDPC_N];

@@ -6,6 +6,11 @@ It is all Rust, with no `unsafe` code and no C libraries to install.
 **Decodes signals down to about -23 dB SNR, up to about 1.8 dB weaker than the standard WSJT-X decoder does.** See
 [Sensitivity](https://github.com/Ulterior/express8c#sensitivity) of the C version, which finds the same.
 
+**New in 1.7: [`kiwi-sdr-skimmer`](#live-from-a-kiwisdr) finds about 15% more with `--extra-deep`.** It remembers what the last slots have brought and
+looks for [messages that are expected](#expected-messages), such as the next `CQ` of a station that has faded, or its `73`. A `+` marks them. In your
+own program, use [`decode_next`](#expected-messages) with a `Memory`. Single recordings decode as before. Messages with `CQ`, `DE` or `QRZ` where the
+sender should be, which were always false, are no longer shown, and callsigns such as `W1MA/1MA` get their country.
+
 **New in 1.6: `--extra-deep` finds 2% more in busy slots,** as [express8c 1.6.0](https://github.com/Ulterior/express8c/blob/main/OPTIMIZATIONS.md#overlapping-stations-together-version-16)
 does. It takes stations that overlap out of the recording together, which uncovers weaker ones below them. In 4,293 slots from KiwiSDR receivers express8c
 found 2,540 messages more than before and missed 17. In 1,577 of these slots express8rust finds the same messages, but for 12 of 38,381 at the
@@ -38,13 +43,13 @@ messages in the terminal. It needs no radio and no sound card.
 frequency. Depth 3 and [`--extra-deep`](#--extra-deep) (`extra_deep` in the library) now keep every message that depth 2 finds. Version
 1.1.1 found more because it no longer [misses strong signals](#why-strong-signals-were-missed).
 
-| Messages in the 54 test recordings | 1.1.0 | 1.1.1 | 1.2.0 | 1.3.0 | 1.5.0 | 1.6.0 |
-|---|---|---|---|---|---|---|
-| Depth 1 | 343 | 353 | 353 | 353 | 353 | 353 |
-| Depth 2 | 403 | 417 | 430 | 430 | 430 | 430 |
-| Depth 3 | 415 | 429 | 447 | 447 | 447 | 447 |
-| Depth 2, `--extra-deep` | 444 | 458 | 481 | 490 | 490 | 491 |
-| Depth 3, `--extra-deep` | 448 | 464 | 494 | 501 | 502 | 503 |
+| Messages in the 54 test recordings | 1.1.0 | 1.1.1 | 1.2.0 | 1.3.0 | 1.5.0 | 1.6.0 | 1.7.0 |
+|---|---|---|---|---|---|---|---|
+| Depth 1 | 343 | 353 | 353 | 353 | 353 | 353 | 353 |
+| Depth 2 | 403 | 417 | 430 | 430 | 430 | 430 | 430 |
+| Depth 3 | 415 | 429 | 447 | 447 | 447 | 447 | 447 |
+| Depth 2, `--extra-deep` | 444 | 458 | 481 | 490 | 490 | 491 | 491 |
+| Depth 3, `--extra-deep` | 448 | 464 | 494 | 501 | 502 | 503 | 503 |
 
 ### Why strong signals were missed
 
@@ -186,6 +191,7 @@ It returns a list of messages in the order they were decoded, at most 200:
 | `quality` | Near 1 is a clean decode, near 0 or negative is marginal and more likely false |
 | `apriori_type` | Type of a-priori information used, 0 if none |
 | `extra_deep` | `true` if only the extra deep steps found it |
+| `expected` | `true` for an [expected message](#expected-messages) |
 
 To decode several recordings at once, use a decoder for each. See also [Threads](#threads).
 
@@ -208,6 +214,38 @@ let options = DecodeOptions {
 | `Replying`, `Report` | messages to you, and those from the other station |
 | `RogerReport`, `Rogers` | messages from the other station, and exactly `RRR`, `73` and `RR73` |
 | `Signoff` | messages from the other station, `CQ`, and messages to you |
+
+### Expected messages
+
+To read a message that can be anything, a signal needs a certain strength. To tell whether a message that is known already is there takes much
+less. A `Memory` keeps what was received. After each slot the decoder then looks for the stations of the last 2 minutes that it has not heard now, with the
+messages they may send:
+
+- what they have sent before,
+- the next steps of their contacts: a report from -26 to +24 dB with or without `R`, `RRR`, `RR73`, `73`,
+- `CQ` with their locator.
+
+It looks near the frequency where the station itself was sending, and on that of its partner. A station that was never heard before cannot be found in this way.
+[`kiwi-sdr-skimmer`](#live-from-a-kiwisdr) does this with `--extra-deep`. In your own program:
+
+```rust
+let (mut decoder, mut memory) = (Decoder::new(), Memory::new());
+let options = DecodeOptions { depth: Depth::Deep, extra_deep: true, ..Default::default() };
+
+// for one slot after the other; start: its UTC time in s
+let messages = decoder.decode_next(&samples, &options, &mut memory, start/15);
+```
+
+- The last number says which slot it is, as an `i64`. The next one has the next number, also if a slot is left out in between.
+- For an expected message, `sync` tells how far it is above chance, in standard deviations, and `quality` the share of the symbols whose strongest
+  tone is the right one.
+- Call `memory.clear()` when the receiver or the band changes.
+- Use it with `extra_deep`. It works without, too, but was not measured there.
+
+In 2,453 slots from KiwiSDR receivers, depth 3 with extra deep, express8c found 92,126 messages, and 13,714 expected ones on top (14.9%). About 1 to 2 in
+1,000 of these are false. express8rust finds practically the same: in 240 of these slots 12,383 messages and 1,376
+expected ones, where express8c finds 12,386 and 1,375. Only 11 borderline ones differ. The search takes a few percent more time.
+[How that was measured](https://github.com/Ulterior/express8c/blob/main/OPTIMIZATIONS.md#expected-messages-version-17)
 
 ### Other members
 
@@ -271,10 +309,11 @@ A `*` after the `SNR`, like `-24*`, marks messages that only [`--extra-deep`](#-
 With `--json` each message is a JSON object on a line of its own, without a header line. If no message was found, nothing is printed:
 
 ```
-{"file": "tests/recordings/240822_182015.wav", "index": 0, "message": "UA3LID RW3DW KO84", "snr": 4, "dt": 0.5, "freq": 908.9, "sync": 85.9, "quality": 1.00, "extra_deep": false}
+{"file": "tests/recordings/240822_182015.wav", "index": 0, "message": "UA3LID RW3DW KO84", "snr": 4, "dt": 0.5, "freq": 908.9, "sync": 85.9, "quality": 1.00, "extra_deep": false, "expected": false}
 ```
 
-`extra_deep` is true where the other output has a `*`.
+`extra_deep` is true where the other output has a `*`. `expected` is only true in `kiwi-sdr-skimmer`, for
+[expected messages](#expected-messages).
 
 ### Country of the caller
 
@@ -456,7 +495,7 @@ receiving 44.27.141.185:8073, 18100.000 kHz USB, -99 dBm
 ```
 
 The columns are the time (UTC), SNR in dB, time offset in s, audio frequency in Hz and the message, as in WSJT-X. A `*` after the SNR marks
-what only `--extra-deep` found. With `--json` the objects have these fields in place of `file` and `index`:
+what only `--extra-deep` found, and a `+` [expected messages](#expected-messages). With `--json` the objects have these fields in place of `file` and `index`:
 
 | Field | Meaning |
 |---|---|
@@ -466,6 +505,9 @@ what only `--extra-deep` found. With `--json` the objects have these fields in p
 
 **The delay.** The audio arrives late, often by more than a second, because of the receiver's buffer and the network. The program measures
 this with the time offsets of the first messages and corrects it. It takes one or two slots after each change of the receiver.
+
+**Expected messages.** With `--extra-deep` the program also looks for [messages that are expected](#expected-messages) from the last 2 minutes, and
+marks them with a `+`. It forgets them when the receiver or the correction of the delay changes.
 
 **Quiet receivers.** After 5 slots in a row without a message the program goes on to another receiver of the list, because
 this one may have no antenna or hear nothing on this band. It does so with an address you give, too. To stay with your
@@ -478,7 +520,7 @@ to another one; an address you give is tried first. You can edit the list: one a
 | Option | Default | Meaning |
 |---|---|---|
 | `--depth N` | 3 | Depth, 1 to 3 |
-| `--extra-deep` | off | As in the [decoder](#--extra-deep); needs depth 2 or 3 |
+| `--extra-deep` | off | As in the [decoder](#--extra-deep), and also looks for [expected messages](#expected-messages); needs depth 2 or 3 |
 | `--json` | off | Print each message as a [JSON](#json) object |
 | `--cty.dat`, `--cty.dat=FILE` | off | Add the [country of the caller](#country-of-the-caller) |
 | `--user NAME` | `express8rust` | Shown to the owner in the list of users; your callsign is a good choice |
@@ -504,7 +546,7 @@ and every slot with its messages. A new run adds to the file. Each line starts w
 | `start` | Version and settings, without the password |
 | `note` | What the program also tells on the screen, such as a change of the receiver |
 | `slot` | A slot: receiver, level in dBm, part that arrived, corrected delay in s, mean and highest sample value, number of messages, time for decoding, and how long after the end of the slot the messages were there |
-| `msg` | A message: SNR in dB, with `*` if only `--extra-deep` found it, time offset in s, audio frequency in Hz, `sync` and `qual` as in the [output of the decoder](#output), message, and with `--cty.dat` the country |
+| `msg` | A message: SNR in dB, with `*` if only `--extra-deep` found it and `+` if it was [expected](#expected-messages), time offset in s, audio frequency in Hz, `sync` and `qual` as in the [output of the decoder](#decoder-program) (with a `+`: how far it is above chance, in standard deviations, and the share of the symbols whose strongest tone is the right one), message, and with `--cty.dat` the country |
 | `skip` | A slot that was not decoded, and why |
 
 For `start` and `note` the time is that of the event, for the others the start of the slot. After each slot the file is written to the disk, so a

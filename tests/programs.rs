@@ -106,17 +106,17 @@ fn json_and_countries() {
     for (row, json) in plain[1..].iter().zip(&json) {
         let row: Vec<&str> = row.split(", ").collect();
         let snr = row[4].trim_end_matches('*');
-        assert_eq!(*json, format!("{{\"file\": \"{}\", \"index\": {}, \"message\": \"{}\", \"snr\": {snr}, \"dt\": {}, \"freq\": {}, \"sync\": {}, \"quality\": {}, \"extra_deep\": {}}}",
+        assert_eq!(*json, format!("{{\"file\": \"{}\", \"index\": {}, \"message\": \"{}\", \"snr\": {snr}, \"dt\": {}, \"freq\": {}, \"sync\": {}, \"quality\": {}, \"extra_deep\": {}, \"expected\": false}}",
             row[0], row[1], row[2], row[5], row[6], row[3], row[8], snr != row[4]));
     }
-    assert!(full[1].ends_with("\"extra_deep\": false, \"caller\": {\"callsign\": \"G0FHM\", \"country\": \"England\", \"prefix\": \"G\", \"continent\": \"EU\", \
+    assert!(full[1].ends_with("\"extra_deep\": false, \"expected\": false, \"caller\": {\"callsign\": \"G0FHM\", \"country\": \"England\", \"prefix\": \"G\", \"continent\": \"EU\", \
 \"cq_zone\": 14, \"itu_zone\": 27, \"latitude\": 52.77, \"longitude\": -1.47, \"utc_offset\": 0, \"wae_only\": false}}"), "{}", full[1]);
     assert_eq!(code("decode", &[RECORDING, &format!("--cty.dat={}", folder.at("missing.dat"))]), 1);
     let silent = folder.at("silent.wav");
     fs::write(&silent, Wav { sample_rate: 12000, samples: vec![0; SLOT_SAMPLES] }.to_bytes()).unwrap();
     assert_eq!(text(run("decode", &[&silent, "2", "--json"], "")), "");
-    let odd = Message { text: "a\"b\\c\u{1}".into(), snr: -3, time_offset: -0.01, frequency: 0.5, sync: 0.0, quality: 0.125, apriori_type: 0, extra_deep: true };
-    assert_eq!(odd.to_json(None, None, None), r#"{"message": "a\"b\\c\u0001", "snr": -3, "dt": -0.0, "freq": 0.5, "sync": 0.0, "quality": 0.12, "extra_deep": true}"#);
+    let odd = Message { text: "a\"b\\c\u{1}".into(), snr: -3, time_offset: -0.01, frequency: 0.5, sync: 0.0, quality: 0.125, apriori_type: 0, extra_deep: true, expected: false };
+    assert_eq!(odd.to_json(None, None, None), r#"{"message": "a\"b\\c\u0001", "snr": -3, "dt": -0.0, "freq": 0.5, "sync": 0.0, "quality": 0.12, "extra_deep": true, "expected": false}"#);
 }
 
 #[test]

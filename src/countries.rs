@@ -65,11 +65,13 @@ fn is_no_prefix(text: &str) -> bool {
         || text.strip_prefix(CTY_LOW_POWER).is_some_and(|rest| rest.bytes().all(|b| b == b'P'))
 }
 
-/// The part of a callsign that tells the country: LY1H/P -> LY1H, KH6/LY1H -> KH6
-fn country_part(callsign: &str) -> &str {
+/// The parts of a callsign that can tell the country, the likely one first: LY1H/P -> LY1H, KH6/LY1H -> KH6 LY1H. The second one is for the
+/// case that the first is no prefix after all, as in W1MA/1MA.
+fn country_parts(callsign: &str) -> Vec<&str> {
     match callsign.split_once('/') {
-        None => callsign,
-        Some((left, right)) => if right.len() >= left.len() || is_no_prefix(right) { left } else { right },
+        None => vec![callsign],
+        Some((left, right)) if is_no_prefix(right) => vec![left],
+        Some((left, right)) => if right.len() >= left.len() { vec![left, right] } else { vec![right, left] },
     }
 }
 
@@ -104,13 +106,17 @@ impl Countries {
         Self::new(&from_latin1(&fs::read(path)?)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a cty.dat"))
     }
 
+    fn by_prefix(&self, part: &str) -> Option<&(usize, String)> {
+        let is_other = part.starts_with(CTY_GUANTANAMO) && !CTY_GUANTANAMO_LEN.contains(&part.len());
+        let part = if is_other { CTY_GUANTANAMO_OTHERS } else { part };
+        (1..=part.len()).rev().find_map(|length| self.entries.get(&part[..length]))
+    }
+
     /// The country of a callsign in capital letters. None if it is in none, or unknown.
     pub fn find(&self, callsign: &str) -> Option<Country> {
         if !callsign.is_ascii() || callsign.len() > *CTY_CALL_LEN.end() || CTY_NOWHERE.iter().any(|end| callsign.ends_with(end)) { return None; }
-        let mut part = country_part(callsign);
-        if part.starts_with(CTY_GUANTANAMO) && !CTY_GUANTANAMO_LEN.contains(&part.len()) { part = CTY_GUANTANAMO_OTHERS; }
         let whole = self.entries.get(&format!("{CTY_WHOLE}{callsign}"));
-        let (country, marks) = whole.or_else(|| (1..=part.len()).rev().find_map(|length| self.entries.get(&part[..length])))?;
+        let (country, marks) = whole.or_else(|| country_parts(callsign).iter().find_map(|part| self.by_prefix(part)))?;
         let mut country = self.countries[*country].clone();
         if let Some(cq) = marked(marks, '(') { country.cq_zone = cq as i32; }
         if let Some(itu) = marked(marks, '[') { country.itu_zone = itu as i32; }

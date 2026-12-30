@@ -224,7 +224,7 @@ fn unpack_call(n: u32, calls: &Callsigns) -> Option<String> {
 
 // ---- locators ------------------------------------------------------------------------------
 
-fn pack_grid4(grid: &str) -> u32 {
+pub fn pack_grid4(grid: &str) -> u32 {
     let g = grid.as_bytes();
     let (field, square) = (|i: usize| (g[i] - b'A') as u32, |i: usize| (g[i] - b'0') as u32);
     ((field(0)*GRID_FIELDS + field(1))*DIGIT_BASE + square(2))*DIGIT_BASE + square(3)
@@ -575,6 +575,7 @@ fn unpack_standard(mut r: Reader, calls: &Callsigns, my_call: &str, affix: &str,
     let mut words = Vec::new();
     for i in 0..2 {
         let (n, has_affix) = (r.get(CALL_BITS), r.flag());
+        if i > 0 && n < TOKENS { return None; }               // CQ, DE or QRZ where the sender should be
         let is_mine = i == 0 && is_hash_of(my_call, n.wrapping_sub(TOKENS), HASH22);
         let mut call = if is_mine { format!("<{my_call}>") } else { unpack_call(n, calls)? };
         if let Some(what) = call.strip_prefix(WORD_CQ_MOD).filter(|_| i == 0) { call = format!("{WORD_CQ_SP}{what}"); }
@@ -610,7 +611,8 @@ fn unpack_standard(mut r: Reader, calls: &Callsigns, my_call: &str, affix: &str,
 
 fn unpack_rtty(mut r: Reader, calls: &Callsigns) -> Option<String> {
     let thanks = if r.flag() { WORD_TU_SP } else { "" };
-    let (a, b) = (unpack_call(r.get(CALL_BITS), calls), unpack_call(r.get(CALL_BITS), calls));
+    let (a, sender) = (unpack_call(r.get(CALL_BITS), calls), r.get(CALL_BITS));
+    let b = unpack_call(sender, calls).filter(|_| sender >= TOKENS);
     let (a, b, roger) = (a?, b?, if r.flag() { WORD_R_SP } else { "" });
     let (report, n) = (RTTY_REPORT_BASE + RTTY_REPORT_STEP*r.number(RTTY_REPORT_BITS), r.number(RTTY_EXCH_BITS));
     let exchange = match state_name(n - RTTY_STATE_BASE) {
@@ -685,6 +687,16 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert_ne!(messages[0], messages[1]);
         for message in messages { assert_eq!(unpack(message, &Callsigns::new(), "", "").unwrap().0, "LY1H K1ABC RR73"); }
+    }
+
+    #[test]
+    fn no_cq_where_the_sender_should_be() {
+        for token in [1003 + 14*27*27*27 + 18*27*27 + 9*27 + 22, 0, 2] {      // CQ_NRIV, DE and CQ as the 28 bits of the sender
+            let bits = pack("K1ABC W9XYZ EN37", &mut Callsigns::new());
+            let sender = MSG_BITS - AP_CALL_BITS - CALL_BITS;
+            let bits = bits & !(((1 << CALL_BITS) - 1) << sender) | token << sender;
+            assert_eq!(unpack(bits, &Callsigns::new(), "", ""), None);
+        }
     }
 
     /// Any 77 bits can arrive. They must not make the decoder fail.

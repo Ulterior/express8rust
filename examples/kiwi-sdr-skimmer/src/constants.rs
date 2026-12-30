@@ -47,6 +47,7 @@ pub const CTY_FILE: &str = "cty.dat";
 pub const COMMENT: char = '#';                          // starts a comment in the list
 pub const MESSAGE_WIDTH: usize = 22;                    // of the message, before the country
 pub const EXTRA_DEEP_MARK: &str = "*";                  // after the SNR of a message that only --extra-deep finds
+pub const EXPECTED_MARK: &str = "+";                    // after the SNR of a message that was only found because it was expected
 pub const LOG_KIND_WIDTH: usize = 5;                    // of the kind of a line in the file of --output
 
 // ==== times ==================================================================

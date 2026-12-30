@@ -13,7 +13,7 @@ impl Message {
         if let Some(file) = file { json += &format!("\"file\": {}, ", quoted(file)); }
         if let Some(index) = index { json += &format!("\"index\": {index}, "); }
         json += &format!("\"message\": {}, \"snr\": {}, \"dt\": {:.1}, \"freq\": {:.1}, ", quoted(&self.text), self.snr, self.time_offset, self.frequency);
-        json += &format!("\"sync\": {:.1}, \"quality\": {:.2}, \"extra_deep\": {}", self.sync, self.quality, self.extra_deep);
+        json += &format!("\"sync\": {:.1}, \"quality\": {:.2}, \"extra_deep\": {}, \"expected\": {}", self.sync, self.quality, self.extra_deep, self.expected);
         if let Some((countries, sender)) = countries.zip(Countries::sender_of(&self.text)) {
             json += &format!(", \"caller\": {{\"callsign\": {}", quoted(sender));
             if let Some(c) = countries.find(sender) {

@@ -274,6 +274,35 @@ pub const AP_LLR_GAIN: f32 = 1.01;
 pub const AP_CALL_BITS: usize = 29;                     // a callsign and its /R or /P
 pub const AP_DUMMY_CALL: &str = "KA1ABC";               // stands for an unknown second callsign
 
+// Expected messages, see memory.rs: what the stations of the last slots have sent, or would send next, is compared with what is left of
+// the audio
+pub const MEMORY_SLOTS: i64 = 8;                        // slots back
+pub const MEMORY_ANSWERS: i64 = 3;                      //   ... and for messages that ask for an answer
+pub const MEMORY_STATIONS: usize = 600;                 // looked for in a slot
+pub const MEMORY_PARTNERS: usize = 4;                   // whom a station has called, its last ones
+pub const MEMORY_TEXTS: usize = 2048;                   // expected of a station
+pub const MEMORY_NEAR: f32 = 10.0;                      // Hz: a station heard at two places further apart than this sends two signals
+pub const MEMORY_DF: i32 = 4;                           // it is looked for around its last place, this many steps each way in frequency ...
+pub const MEMORY_DT: i32 = 4;                           //   ... and in time ...
+pub const MEMORY_HZ: f32 = 0.5;                         //   ... of 0.5 Hz and 5 ms, ...
+pub const MEMORY_COARSE: usize = 2;                     //   ... first only at every second one
+pub const MEMORY_GROUPS: usize = 4;                     // the amplitudes of 1, 2, 4 and 8 symbols are added before they are squared
+pub const MEMORY_CAP: f32 = 12.0;                       // the most that one group can count, in units of the noise
+pub const MEMORY_CHANCE: usize = 64;                    // random messages that show what chance reaches ...
+pub const MEMORY_CHANCE_COARSE: usize = 16;             //   ... and in the first look
+pub const MEMORY_SEED: u32 = 12345;
+pub const RANDOM_FACTOR: u32 = 1103515245;
+pub const RANDOM_STEP: u32 = 12345;
+pub const MEMORY_SPREAD_MIN: f64 = 1e-3;
+pub const MEMORY_REPORTS: std::ops::RangeInclusive<i32> = -26..=24; // dB: reports that are expected
+// What a message has to reach, in standard deviations of the random ones: all of it, and its second half alone, which has nothing but
+// parity and checksum, so that it is different for each text of a station. More for a report, as there are 51 of them
+pub const MEMORY_LEAST: f64 = 6.0;
+pub const MEMORY_LEAST_HALF: f64 = 4.0;
+pub const MEMORY_LEAST_REPORT: f64 = 7.0;
+pub const MEMORY_LEAST_REPORT_HALF: f64 = 5.5;
+pub const MEMORY_LEAST_COARSE: f64 = 2.5;               // in the first look
+
 pub const MAX_DECODES: usize = 200;                     // messages kept per recording
 
 // ==== 4  text and callsigns ==================================================
@@ -388,6 +417,7 @@ pub const REPORT_BLANK: i32 = 1;
 pub const REPORT_RRR: i32 = 2;
 pub const REPORT_RR73: i32 = 3;
 pub const REPORT_73: i32 = 4;
+pub const REPORT_FIRST: i32 = 5;                         // a number from here on: dB + REPORT_OFFSET
 pub const REPORT_OFFSET: i32 = 35;
 pub const REPORT_MAX: i32 = 50;                         // -50 to -31 dB are sent as 51 to 70
 pub const REPORT_WRAP: i32 = 101;

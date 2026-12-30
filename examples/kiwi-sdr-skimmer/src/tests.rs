@@ -33,13 +33,16 @@ fn the_list_has_only_addresses() {
 #[test]
 fn delay() {
     let mut finder = DelayFinder::default();
-    assert_eq!(finder.add("a", 0.0, &[0.9, 1.0]), None);                      // too few
-    assert_eq!(finder.add("a", 0.0, &[1.1, 1.0, 3.0]), Some(1.0));            // the median: one station is wrong
-    assert_eq!(finder.add("a", 1.0, &[0.02, -0.03, 0.0]), None);              // corrected
-    assert_eq!(finder.add("b", 0.0, &[]), None);                              // another receiver, without messages
-    assert_eq!(finder.add("b", 0.0, &[]), Some(2.5));                         // so it may be very late
-    assert_eq!(finder.add("b", 2.5, &[]), None);
-    assert_eq!(finder.add("b", 2.5, &[]), Some(0.0));                         // it was not
+    assert_eq!(finder.add("a", 0.0, &[0.9, 1.0], 0), None);                      // too few
+    assert_eq!(finder.add("a", 0.0, &[1.1, 1.0, 3.0], 0), Some(1.0));            // the median: one station is wrong
+    assert_eq!(finder.add("a", 1.0, &[0.02, -0.03, 0.0], 0), None);              // corrected
+    assert_eq!(finder.add("b", 0.0, &[], 0), None);                              // another receiver, without messages
+    assert_eq!(finder.add("b", 0.0, &[], 0), Some(2.5));                         // so it may be very late
+    assert_eq!(finder.add("b", 2.5, &[], 0), None);
+    assert_eq!(finder.add("b", 2.5, &[], 0), Some(0.0));                         // it was not
+    assert_eq!(finder.add("c", 0.0, &[], 0), None);
+    assert_eq!(finder.add("c", 0.0, &[], 1), None);                           // an expected message: the delay cannot be wrong
+    assert_eq!(finder.add("c", 0.0, &[], 0), None);
 }
 
 #[test]

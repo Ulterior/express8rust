@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use crate::band::{Band, Failure};
 use crate::callsigns::Callsigns;
 use crate::constants::*;
-use crate::demodulator::{Apriori, Context, Demodulator, Noise, Signal};
+use crate::demodulator::{Apriori, Context, Demodulator, Noise, Signal, snr_of};
+use crate::expected::ExpectedFinder;
 use crate::ldpc_code::Message as MessageBits;
+use crate::memory::Memory;
 use crate::message;
 use crate::search::Search;
 use crate::simd::round;
@@ -102,14 +104,17 @@ pub struct Message {
     pub time_offset: f32,
     /// Frequency of the lowest tone in Hz.
     pub frequency: f32,
-    /// Strength of the synchronisation tones relative to the noise.
+    /// Strength of the synchronisation tones relative to the noise. If expected: how far it is above chance, in standard deviations.
     pub sync: f32,
-    /// Near 1 is a clean decode, near 0 or negative is marginal and more likely false.
+    /// Near 1 is a clean decode, near 0 or negative is marginal and more likely false. If expected: share of the symbols whose strongest
+    /// tone is the right one.
     pub quality: f32,
     /// Type of a-priori information used, 0 if none.
     pub apriori_type: i32,
     /// Only the extra deep steps found it.
     pub extra_deep: bool,
+    /// It was only found because the memory expected it, see [`Decoder::decode_next`].
+    pub expected: bool,
 }
 
 /// How well each frequency matched the sync tones in the first search, for the curve in the spectrogram.
@@ -155,6 +160,8 @@ impl Sample for f32 {
 /// Every signal that is subtracted changes a little what is found after it, and now and then a message gets lost by that. So the finds
 /// of the methods that were added last (`Signal::extra`) wait for the last stage of `extra_deep`.
 ///
+/// With a memory it looks at last for messages that are expected from the slots before, see [`decode_next`](Self::decode_next).
+///
 /// All candidates of a pass see the same audio, so they are decoded in parallel. Their results are then used in the order of
 /// the candidates, so the messages do not depend on the number of threads.
 pub struct Decoder {
@@ -162,6 +169,7 @@ pub struct Decoder {
     pub callsigns: Callsigns,
     workers: Workers,
     demodulators: PerWorker<Demodulator>,
+    finders: PerWorker<ExpectedFinder>,
     band: Band,
     search: Search,
     subtractor: Subtractor,
@@ -221,6 +229,11 @@ impl Stage {
     }
 }
 
+/// Power of the noise at a frequency, from the levels of the search.
+fn power_of(noise: &[f32], freq: f32) -> f32 {
+    DB_PER_BEL.powf(BEL_PER_DB*(noise[(freq/SPEC_DF + 0.5).floor() as usize - 1] - BASE_REF_DB))
+}
+
 /// Has the end of a signal arrived by the middle stage?
 fn is_early(signal: &Signal) -> bool {
     signal.time - NOMINAL_START < EARLY_MAX_DT
@@ -244,6 +257,7 @@ impl Decoder {
         Self {
             callsigns: Callsigns::new(),
             demodulators: PerWorker::new(&workers, Demodulator::new),
+            finders: PerWorker::new(&workers, ExpectedFinder::new),
             band: Band::new(),
             search: Search::new(&workers),
             subtractor: Subtractor::new(),
@@ -270,6 +284,17 @@ impl Decoder {
     /// recording is filled up with silence, and a longer one is cut. If low_frequency is above high_frequency, only the
     /// former is searched. Returns at most 200 messages, in the order they were decoded.
     pub fn decode<S: Sample>(&mut self, samples: &[S], options: &DecodeOptions) -> Vec<Message> {
+        self.run(samples, options, None)
+    }
+
+    /// The same for one of several slots that follow each other: it also looks for messages that are expected from what was heard in the
+    /// slots before, best with extra_deep. The memory is the same for all of them. slot is the number of this one, for example its UTC time
+    /// in seconds divided by 15; the next one has the next number.
+    pub fn decode_next<S: Sample>(&mut self, samples: &[S], options: &DecodeOptions, memory: &mut Memory, slot: i64) -> Vec<Message> {
+        self.run(samples, options, Some((memory, slot)))
+    }
+
+    fn run<S: Sample>(&mut self, samples: &[S], options: &DecodeOptions, memory: Option<(&mut Memory, i64)>) -> Vec<Message> {
         // before and after the slot there is always silence
         let (slot, silence) = self.received[LEAD_IN..LEAD_IN + SLOT_SAMPLES].split_at_mut(samples.len().min(SLOT_SAMPLES));
         for (level, sample) in slot.iter_mut().zip(samples) { *level = sample.to_level(); }
@@ -308,7 +333,37 @@ impl Decoder {
             if settings.extra_deep { self.last_stage(&settings, &apriori); }
         }
         self.merge_doubles();
+        if let Some((memory, slot)) = memory { self.expected(&settings, memory, slot); }
         std::mem::take(&mut self.messages)
+    }
+
+    /// Adds the messages that are expected from the slots before and are in what is left of the recording.
+    fn expected(&mut self, settings: &Settings, memory: &mut Memory, slot: i64) {
+        let mut places = memory.places(slot, &self.signals);
+        if !places.is_empty() {                               // for the spectrum and the noise
+            let audio = &self.audio[LEAD_IN..];
+            let candidates = self.search.run(&self.workers, audio, &mut self.band, settings.range, SYNCMIN_NORMAL, settings.qso_freq);
+            if candidates.is_none() { places.clear(); }
+        }
+        let (band, demodulators, finders, known) = (&self.band, &self.demodulators, &self.finders, &*memory);
+        let finds = self.workers.run(places.iter().collect(), |place, worker| {
+            finders.of(worker).find(&mut demodulators.of(worker), band, place, &known.expect(slot, place.last.text))
+        });
+        for find in memory.keep(slot, &self.signals, &places, finds) {
+            let (text, heard) = message::unpack(find.place.text.message, &self.callsigns, &settings.my_call, &settings.his_call).unwrap_or_default();
+            for call in heard { self.callsigns.add(&call); }
+            self.messages.push(Message {
+                text,
+                snr: round(snr_of(find.power, power_of(&self.search.noise, find.place.freq)).max(SNR_MIN)),
+                time_offset: find.place.time - NOMINAL_START,
+                frequency: find.place.freq,
+                sync: find.clear,
+                quality: find.share,
+                apriori_type: 0,
+                extra_deep: false,
+                expected: true,
+            });
+        }
     }
 
     /// The middle and the full stage of depth 2, after the first one.
@@ -390,9 +445,8 @@ impl Decoder {
             };
             let (search, demodulators) = (&self.search, &self.demodulators);
             let results = self.workers.run(candidates.iter().collect(), |candidate, worker| {
-                let level = |noise: &[f32]| DB_PER_BEL.powf(BEL_PER_DB*(noise[(candidate.freq/SPEC_DF + 0.5).floor() as usize - 1] - BASE_REF_DB));
-                let printed = level(&search.noise);
-                let least = if settings.extra_deep && stage != Stage::Normal { printed.min(level(&search.noise_in_parts)) } else { printed };
+                let printed = power_of(&search.noise, candidate.freq);
+                let least = if settings.extra_deep && stage != Stage::Normal { printed.min(power_of(&search.noise_in_parts, candidate.freq)) } else { printed };
                 let again = track && depth == DEPTH_DEEP && context.band.would_fail(candidate, TRIED_TRACKER + DEPTH_NORMAL, !apriori.is_empty());
                 demodulators.of(worker).decode(candidate, Noise { printed, least }, again, &context)
             });
@@ -441,6 +495,7 @@ impl Decoder {
             quality: 1.0 - (signal.errors as f32 + signal.distance)/QUAL_SCALE,
             apriori_type: signal.apriori,
             extra_deep,
+            expected: false,
         });
         self.signals.push(signal);
         self.starts.push(None);

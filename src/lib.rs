@@ -28,6 +28,7 @@ mod countries;
 mod decoder;
 mod demodulator;
 mod encoder;
+mod expected;
 mod fft;
 mod font;
 mod gfsk;
@@ -35,6 +36,7 @@ mod json;
 mod ldpc_code;
 mod ldpc_decoder;
 mod ldpc_tables;
+mod memory;
 mod message;
 #[doc(hidden)]
 pub mod programs;
@@ -52,6 +54,7 @@ pub use callsigns::Callsigns;
 pub use countries::{Countries, Country};
 pub use decoder::{DecodeOptions, Decoder, Depth, Message, QsoState, Sample, SyncCurve};
 pub use encoder::{MessageError, encode, tones};
+pub use memory::Memory;
 pub use spectrogram::{Level, Spectrogram, SpectrogramOptions};
 pub use wav::{Wav, WavError};
 

@@ -18,7 +18,7 @@ fn senders() {
 #[test]
 fn countries() {
     let countries = Countries::read("cty.dat").unwrap();
-    for (callsign, country) in [("LY1H/P", "Lithuania"), ("KH6/LY1H", "Hawaii"), ("LY1H/QRP", "Lithuania"), ("UA9ABC", "Asiatic Russia"),
+    for (callsign, country) in [("LY1H/P", "Lithuania"), ("KH6/LY1H", "Hawaii"), ("LY1H/QRP", "Lithuania"), ("W1MA/1MA", "United States"), ("UA9ABC", "Asiatic Russia"),
         ("IT9ABC", "Sicily"), ("KG4AA", "Guantanamo Bay"), ("KG4ABC", "United States"), ("4U1UN", "United Nations HQ")] {
         assert_eq!(countries.find(callsign).unwrap().name, country, "{callsign}");
     }

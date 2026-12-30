@@ -16,12 +16,13 @@ pub struct DelayFinder {
 
 impl DelayFinder {
     /// Takes the time offsets of the messages of a slot, in s. delay: what was already corrected in this slot. Returns the new
-    /// delay, or None to keep it.
-    pub fn add(&mut self, receiver: &str, delay: f64, offsets: &[f64]) -> Option<f64> {
+    /// delay, or None to keep it. expected: number of the messages that were expected. Their offsets are not among the others, because they are
+    /// looked for where the station was before, so they tell nothing new.
+    pub fn add(&mut self, receiver: &str, delay: f64, offsets: &[f64], expected: usize) -> Option<f64> {
         if self.receiver != receiver { *self = Self { receiver: receiver.into(), ..Self::default() }; }
         self.late.extend(offsets.iter().map(|offset| delay + offset));
         self.late.drain(..self.late.len().saturating_sub(DELAY_KEEP));
-        self.empty = if offsets.is_empty() { self.empty + 1 } else { 0 };
+        self.empty = if offsets.is_empty() && expected == 0 { self.empty + 1 } else { 0 };
         if self.late.len() < DELAY_MESSAGES {
             if self.empty < DELAY_EMPTY { return None; }
             self.empty = 0;
